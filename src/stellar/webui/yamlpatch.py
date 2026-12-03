@@ -176,7 +176,7 @@ class ConfigDocument:
 
     def _section_range(self, section: str) -> tuple[int, int]:
         """返回顶层段的 ``[start, end)``（start 指向 ``section:`` 那一行）。"""
-        pattern = re.compile(rf"^{re.escape(section)}:[ \t]*(?:#.*)?$")
+        pattern = re.compile(rf"^{re.escape(section)}:[ \t]*(?:\{{[ \t]*\}}[ \t]*)?(?:#.*)?$")
         start = next((i for i, line in enumerate(self._lines) if pattern.match(line)), None)
         if start is None:
             raise PatchError(f"配置里没有 {section}: 段")
@@ -270,6 +270,10 @@ class ConfigDocument:
         """在段末补一行（用户文件里删掉过的字段，从界面改回非默认值时会走到这里）。"""
         start, end = self._section_range(section)
         anchor = self._last_content_line(start, end)
+        head, rest = self._lines[start].split(":", 1)
+        current, comment = _split_trailing_comment(rest)
+        if current.strip().startswith("{"):
+            self._lines[start] = f"{head}:{comment}"
         if isinstance(value, list):
             rendered = encode_flow_list(value)
         elif isinstance(value, dict):
@@ -307,6 +311,18 @@ class ConfigDocument:
     # ------------------------------------------------------------------
     # mcp.servers 专用（列表项，缩进 4 / 6）
     # ------------------------------------------------------------------
+
+    def set_initial_servers(self, servers: list[dict[str, Any]]) -> None:
+        """写入尚无列表项的 ``mcp.servers``，保留列表标题上的注释。"""
+        field = self._field_range("mcp", "servers")
+        if field is None:
+            self._insert_field("mcp", "servers", [])
+            start, _ = self._servers_range()
+        else:
+            start, _ = field
+        _, comment = _split_trailing_comment(self._lines[start].split(":", 1)[1])
+        _, header, *items = render_section("mcp", {"servers": servers}).splitlines()
+        self._lines[start : start + 1] = [f"{header}{comment}", *items]
 
     def _servers_range(self) -> tuple[int, int]:
         """返回 ``servers:`` 之下整个列表块的 ``[首项行, 块结束+1)``。"""

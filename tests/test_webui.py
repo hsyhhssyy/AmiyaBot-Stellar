@@ -394,6 +394,47 @@ def test_save_initial_config_in_any_order(work_dir: Path, order: tuple[str, ...]
     assert updated["mcp"]["servers"][0]["url"] == "http://127.0.0.1:9000/mcp"
 
 
+def test_save_creates_missing_qq_and_model_sections(work_dir: Path) -> None:
+    mcp = SAMPLE[SAMPLE.index("mcp:"):SAMPLE.index("web:")]
+    webui = SAMPLE[SAMPLE.index("webui:"):]
+    original = mcp + webui
+    path = _write(work_dir, original)
+    state = _state(path)
+
+    qq = {"secrets.qq_appid": "102000001", "secrets.qq_client_secret": "test-secret"}
+    llm = {"llm.model": "deepseek-chat", "llm.api_key": "sk-test"}
+    for changes in (qq, llm):
+        status, body = state.save(changes, None, force=False)
+        assert status == 200 and body["ok"] and body["changed"], body
+        assert body["wrote"] == list(changes)
+
+    updated = path.read_text(encoding="utf-8")
+    assert updated.startswith(original)
+    data = yaml.safe_load(updated)
+    assert data["secrets"] == {"qq_appid": "102000001", "qq_client_secret": "test-secret"}
+    assert data["llm"] == {"model": "deepseek-chat", "api_key": "sk-test"}
+
+
+@pytest.mark.parametrize(
+    "mcp", ["", "mcp: {} # empty\n", "mcp:\n  auth_token: demo # token\n", "mcp:\n  servers: [] # list\n"]
+)
+def test_save_creates_first_mcp_server(work_dir: Path, mcp: str) -> None:
+    original = "webui:\n  host: 127.0.0.1 # console\n" + mcp
+    path = _write(work_dir, original)
+    state = _state(path)
+    url = "http://127.0.0.1:9000/mcp"
+
+    status, body = state.save({}, [{"url": url}], force=False)
+
+    assert status == 200 and body["ok"] and body["changed"], body
+    updated = path.read_text(encoding="utf-8")
+    assert _comments(updated) == _comments(original)
+    data = yaml.safe_load(updated)
+    assert data["mcp"]["servers"][0]["url"] == url
+    if "auth_token" in mcp:
+        assert data["mcp"]["auth_token"] == "demo"
+
+
 @pytest.mark.parametrize(
     ("changes", "error_path"),
     [

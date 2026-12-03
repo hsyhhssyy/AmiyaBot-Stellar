@@ -994,8 +994,11 @@ class _State:
                 }
             raw = loaded if isinstance(loaded, dict) else {}
 
-            merged = _deep_merge(raw, _unflatten(values))
+            changes = _unflatten(values)
+            sections = set(changes)
+            merged = _deep_merge(raw, changes)
             if servers is not None:
+                sections.add("mcp")
                 mcp_block = merged.get("mcp")
                 merged["mcp"] = {
                     **(mcp_block if isinstance(mcp_block, dict) else {}),
@@ -1005,9 +1008,6 @@ class _State:
             missing, invalid, _ = check_config(merged, quiet=True)
             issues = _collect_issues(missing, invalid)
             if issues and not force:
-                sections = {path.partition(".")[0] for path in values}
-                if servers is not None:
-                    sections.add("mcp")
                 blockers = _save_blockers(raw, issues, sections)
                 if blockers:
                     return HTTPStatus.UNPROCESSABLE_ENTITY, {
@@ -1017,20 +1017,37 @@ class _State:
                     }
 
             document = ConfigDocument(text)
+            created = sections - raw.keys()
+            for section in merged:
+                if section in created:
+                    document.replace_section(section, render_section(section, merged[section]))
+
             wrote: list[str] = []
             failed: list[dict[str, str]] = []
             for path, value in values.items():
                 section, _, key = path.partition(".")
                 try:
-                    document.set_value(section, key, value)
+                    if section not in created:
+                        document.set_value(section, key, value)
                     wrote.append(path)
                 except PatchError as exc:
                     failed.append({"path": path, "message": str(exc)})
 
             if servers is not None:
-                wrote_servers, failed_servers = self._patch_servers(document, raw, servers)
-                wrote.extend(wrote_servers)
-                failed.extend(failed_servers)
+                existing_mcp = raw.get("mcp")
+                existing_servers = existing_mcp.get("servers") if isinstance(existing_mcp, dict) else None
+                if isinstance(existing_servers, list) and existing_servers:
+                    wrote_servers, failed_servers = self._patch_servers(document, raw, servers)
+                    wrote.extend(wrote_servers)
+                    failed.extend(failed_servers)
+                else:
+                    initial_servers = merged["mcp"]["servers"]
+                    try:
+                        if "mcp" not in created and initial_servers != existing_servers:
+                            document.set_initial_servers(initial_servers)
+                        wrote.extend("mcp.servers[+]" for _ in initial_servers)
+                    except PatchError as exc:
+                        failed.append({"path": "mcp.servers", "message": str(exc)})
 
             if failed:
                 return HTTPStatus.INTERNAL_SERVER_ERROR, {
