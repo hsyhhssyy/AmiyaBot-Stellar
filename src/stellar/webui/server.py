@@ -592,6 +592,7 @@ class _State:
             return HTTPStatus.OK, {
                 "ok": True, "items": [], "total": 0, "cost": "0",
                 "requests": 0, "unknown": 0, "unpriced": 0, "options": {}, "keys": {},
+                "group_ids": [],
             }
         try:
             result = store.query(

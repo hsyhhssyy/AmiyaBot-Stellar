@@ -5,6 +5,7 @@
   const { ref, reactive, computed, onMounted, h } = Vue;
   const S = window.Stellar;
   const LIMIT = 100;
+  const filterToggle = { open: "收起筛选", closed: "展开筛选" };
   const groupings = [
     ["key_scope", "每日 · API Key · 群/私聊"],
     ["key", "每日 · API Key"],
@@ -21,7 +22,7 @@
     success: "成功", rejected: "拒绝",
   };
   const filterDefs = [
-    ["key_id", "API Key"], ["channel", "渠道"], ["channel_id", "群号 / 私聊 ID"],
+    ["key_id", "API Key"], ["channel", "渠道"], ["channel_id", "群聊 / 私聊 ID"],
     ["provider", "供应商"], ["model", "模型"], ["purpose", "调用用途"],
     ["status", "请求状态"], ["billing_status", "计费状态"],
   ];
@@ -37,7 +38,11 @@
   function scope(row) {
     if (row.channel === "public") return "公共任务";
     if (!row.channel) return "—";
+    if (row.channel === "group" && row.channel_id) return billingGroupLabel(row.channel_id);
     return (labels[row.channel] || row.channel) + (row.channel_id ? " · " + row.channel_id : "");
+  }
+  function billingGroupLabel(id) {
+    return `${S.store.groupNames[id] || labels.group}(${id.slice(0, 5)})`;
   }
   function dateTime(row) {
     return new Date(row.timestamp * 1000).toLocaleString("zh-CN", {
@@ -57,16 +62,21 @@
       const start = ref(localDay(-6));
       const end = ref(localDay());
       const groupBy = ref("key_scope");
-      const result = ref({ items: [], total: 0, cost: "0", requests: 0, unknown: 0, unpriced: 0, options: {}, keys: {} });
+      const result = ref({ items: [], total: 0, cost: "0", requests: 0, unknown: 0, unpriced: 0, options: {}, keys: {}, group_ids: [] });
+      const groupIds = computed(() => new Set(result.value.group_ids));
+      const filtersOpen = ref(true);
       const page = ref(1);
       const loading = ref(false);
       const error = ref("");
       const detail = ref(null);
       let requestNo = 0;
       function options(key) {
-        return [{ label: "全部", value: "" }, ...(result.value.options[key] || []).map(value => ({
-          value, label: key === "key_id" ? result.value.keys[value] || value.slice(0, 8) : labels[value] || value,
-        }))];
+        return [{ label: "全部", value: "" }, ...(result.value.options[key] || []).map(value => {
+          let label = labels[value] || value;
+          if (key === "key_id") label = result.value.keys[value] || value.slice(0, 8);
+          if (key === "channel_id") label = groupIds.value.has(value) ? billingGroupLabel(value) : value;
+          return { value, label };
+        })];
       }
       async function load(reset = false) {
         if (reset) page.value = 1;
@@ -86,6 +96,7 @@
             return;
           }
           result.value = data;
+          S.needGroupNames(data.group_ids || []);
         } catch (err) {
           if (current === requestNo) error.value = String(err);
         } finally {
@@ -128,33 +139,43 @@
           { title: "未知费用", key: "unknown", width: 100 },
           { title: "未定价", key: "unpriced", width: 85 },
         );
-        cols.push({ title: "费用（人民币）", key: "cost", width: 150, render: row => money(row.cost) });
+        cols.push({
+          title: isDetail ? "费用（人民币）" : "总费用（人民币）", key: "cost", width: 150,
+          fixed: isDetail ? undefined : "right", render: row => money(row.cost),
+        });
         if (isDetail) cols.push({
           title: "详情", key: "detail", width: 75,
           render: row => h("button", { class: "link", onClick: () => { detail.value = row; } }, "查看"),
         });
         return cols;
       });
+      const scrollWidth = computed(() => columns.value.reduce((width, col) => width + (col.width ?? col.minWidth), 0));
       onMounted(() => load(true));
       return {
-        filters, filterDefs, start, end, groupBy, groupings, result, page, loading, error, detail,
-        options, load, reset, setPage, columns, money, scope, dateTime, displayPrice, labels, LIMIT,
+        filters, filterDefs, filtersOpen, filterToggle, start, end, groupBy, groupings, result, page, loading, error, detail,
+        options, load, reset, setPage, columns, scrollWidth, money, scope, dateTime, displayPrice, labels, LIMIT,
       };
     },
     template: `
       <div class="stack">
         <n-card title="费用账单" size="small">
-          <div class="field-grid">
-            <n-form-item label="开始日期（北京时间）"><n-input v-model:value="start" placeholder="YYYY-MM-DD" /></n-form-item>
-            <n-form-item label="结束日期（北京时间）"><n-input v-model:value="end" placeholder="YYYY-MM-DD" /></n-form-item>
-            <n-form-item v-for="[key,label] in filterDefs" :key="key" :label="label">
-              <n-select v-model:value="filters[key]" :options="options(key)" filterable />
-            </n-form-item>
-            <n-form-item label="聚合方式"><n-select v-model:value="groupBy" :options="groupings" /></n-form-item>
-          </div>
-          <div class="row" style="gap:8px">
-            <n-button type="primary" :loading="loading" @click="load(true)">查询</n-button>
-            <n-button secondary @click="reset">重置</n-button>
+          <template #header-extra>
+            <n-button size="small" text :aria-expanded="filtersOpen" aria-controls="billing-filters"
+              @click="filtersOpen = !filtersOpen">{{ filtersOpen ? filterToggle.open : filterToggle.closed }}</n-button>
+          </template>
+          <div v-show="filtersOpen" id="billing-filters">
+            <div class="field-grid">
+              <n-form-item label="开始日期（北京时间）"><n-input v-model:value="start" placeholder="YYYY-MM-DD" /></n-form-item>
+              <n-form-item label="结束日期（北京时间）"><n-input v-model:value="end" placeholder="YYYY-MM-DD" /></n-form-item>
+              <n-form-item v-for="[key,label] in filterDefs" :key="key" :label="label">
+                <n-select v-model:value="filters[key]" :options="options(key)" filterable />
+              </n-form-item>
+              <n-form-item label="聚合方式"><n-select v-model:value="groupBy" :options="groupings" /></n-form-item>
+            </div>
+            <div class="row" style="gap:8px">
+              <n-button type="primary" :loading="loading" @click="load(true)">查询</n-button>
+              <n-button secondary @click="reset">重置</n-button>
+            </div>
           </div>
         </n-card>
         <n-alert v-if="error" type="error">{{ error }}</n-alert>
@@ -168,7 +189,7 @@
         </n-card>
         <n-card title="请求及计费明细" size="small">
           <n-data-table :columns="columns" :data="result.items" :loading="loading" :pagination="false"
-            :scroll-x="groupBy === 'detail' ? 1200 : 950" size="small" />
+            :scroll-x="scrollWidth" size="small" />
           <div class="row row-wrap" style="justify-content:space-between;margin-top:12px">
             <span class="muted">共 {{ result.total }} 条</span>
             <n-pagination :page="page" :page-size="LIMIT" :item-count="result.total" @update:page="setPage" />

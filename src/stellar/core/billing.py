@@ -285,6 +285,7 @@ class BillingStore:
         groups: dict[tuple, dict[str, Any]] = {}
         details = []
         options: dict[str, set[str]] = {key: set() for key in _FILTERS}
+        group_ids: set[str] = set()
         keys: dict[str, str] = {}
         total_cost, requests, unknown, unpriced = _ZERO, 0, 0, 0
         for row in self.rows(start, end):
@@ -292,6 +293,8 @@ class BillingStore:
                 value = str(row.get(key, ""))
                 if value:
                     options[key].add(value)
+            if row.get("channel") == "group" and row.get("channel_id"):
+                group_ids.add(row["channel_id"])
             if row.get("key_id"):
                 keys[row["key_id"]] = row.get("key_label", "")
             if any(value and row.get(key) != value for key, value in filters.items() if key in _FILTERS):
@@ -334,6 +337,7 @@ class BillingStore:
             "ok": True, "items": details[offset:offset + limit], "total": len(details),
             "cost": str(total_cost), "requests": requests, "unknown": unknown, "unpriced": unpriced,
             "options": {key: sorted(values) for key, values in options.items()}, "keys": keys,
+            "group_ids": sorted(group_ids),
         }
 
     def scope_total(self, channel: str, channel_id: str, start: str, end: str) -> str:

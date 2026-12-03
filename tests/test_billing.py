@@ -26,6 +26,18 @@ def test_price_snapshot_and_scope(tmp_path):
     assert store.query(group_by="detail")["total"] == 2
 
 
+def test_group_name_candidates_cover_all_date_range_options(tmp_path):
+    store = BillingStore(tmp_path)
+    meter = BillingMeter(store, "deepseek", "key", "https://api.deepseek.com", {})
+    for channel, channel_id in (("group", "group-a"), ("group", "group-b"), ("direct", "user-a")):
+        with billing_scope(channel, channel_id, "answer"), meter.attempt("deepseek-flash"):
+            pass
+
+    result = store.query(group_by="day", filters={"channel": "direct"}, limit=1)
+    assert result["options"]["channel_id"] == ["group-a", "group-b", "user-a"]
+    assert result["group_ids"] == ["group-a", "group-b"]
+
+
 def test_deepseek_pricing():
     peak = datetime(2026, 12, 3, 10, tzinfo=BILLING_TZ).timestamp()
     offpeak = datetime(2026, 12, 3, 12, tzinfo=BILLING_TZ).timestamp()

@@ -186,19 +186,20 @@
   // ------------------------------------------------------------------ 群名
 
   const GROUP_NAME_RETRY_MS = 60 * 1000;
-  let groupNameTimer = 0;
+  const GROUP_NAME_BATCH_SIZE = 50;
+  const groupNameRetryAt = new Map();
 
   function needGroupNames(ids) {
-    const missing = ids.filter((id) => id && !(id in store.groupNames));
-    if (!missing.length) return;
-    loadGroupNames(missing);
+    const now = Date.now();
+    const missing = [...new Set(ids)].filter(id => id && !Object.hasOwn(store.groupNames, id)
+      && (groupNameRetryAt.get(id) || 0) <= now);
+    for (const id of missing) groupNameRetryAt.set(id, now + GROUP_NAME_RETRY_MS);
+    for (let offset = 0; offset < missing.length; offset += GROUP_NAME_BATCH_SIZE) {
+      loadGroupNames(missing.slice(offset, offset + GROUP_NAME_BATCH_SIZE));
+    }
   }
 
   async function loadGroupNames(ids) {
-    if (groupNameTimer) return;
-    groupNameTimer = window.setTimeout(() => {
-      groupNameTimer = 0;
-    }, GROUP_NAME_RETRY_MS);
     try {
       const { data } = await request(`/api/group-names?ids=${encodeURIComponent(ids.join(","))}`);
       if (data.names) {
