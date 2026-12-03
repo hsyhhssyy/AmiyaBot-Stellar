@@ -155,3 +155,8 @@ AstraFlow（`https://api.modelverse.cn`）的 Gemini 系列**只在原生协议*
 | 建音色 | `POST /v1/files`（`purpose=tts:speech_reference:IndexTTS-2.5` + `duration_ms`）上传参考音拿 `asset_id`，再 `POST /v1/audio/voice/upload` 登记，返回的 `id` 就是 `voice_id` |
 | 删音色 | `POST /v1/audio/voice/delete` |
 | 参考音限制 | ≤15 MiB，时长 500ms–30s |
+
+
+### DeepSeek 费用
+
+人民币价格表：[模型与价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)，[搜索与抓取](https://api-docs.deepseek.com/zh-cn/guides/search/)，[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。Flash 旧别名使用当前 Flash 单价。高峰工作日时段排除中国法定节假日，内置节假日数据覆盖 2026、2027 年，后续年份需同步维护。语音使用官方限时折扣价（可覆盖）。

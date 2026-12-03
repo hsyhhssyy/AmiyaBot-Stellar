@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from stellar.config import WebSearchConfig
+from stellar.core.billing import BillingMeter, BillingStore
 from stellar.core.contracts import WEB_TOOL_SERVER, MCPToolInfo, ToolResult
 from stellar.core.logging import get_logger
 from stellar.integrations.llm import backoff_seconds
@@ -250,10 +251,12 @@ class WebSearchClient:
         poster: Poster | None = None,
         sleeper: Sleeper | None = None,
         clock: Callable[[], float] = time.monotonic,
+        billing: BillingStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._api_key = (api_key or "").strip()
         self._base = (cfg.base_url or "https://api.deepseek.com").rstrip("/")
+        self._billing = BillingMeter(billing, "deepseek", api_key, self._base)
         self._clock = clock
         self._sleep = sleeper or asyncio.sleep
         self._quota: deque[float] = deque()
@@ -465,7 +468,15 @@ class WebSearchClient:
             hint: float | None = None
             reason = ""
             try:
-                reply = await asyncio.wait_for(self._poster(url, payload), timeout=remaining)
+                with self._billing.attempt(kind, attempt, purpose=f"web_{kind}", unit=True) as charge:
+                    reply = await asyncio.wait_for(self._poster(url, payload), timeout=remaining)
+                    code = int(getattr(reply, "status_code", 0) or 0)
+                    if code == 200:
+                        result = self._decode(reply, kind)
+                        if isinstance(result, dict):
+                            charge.finish(quantity=int(bool(result.get("results" if kind == "search" else "content"))))
+                    elif code:
+                        charge.finish(status="rejected")
             except TimeoutError:
                 reason, last_error = "timeout", f"搜索超时（{self._cfg.timeout_s:g}s），这次没查成。"
             except (httpx2.TransportError, ConnectionError, OSError) as exc:
@@ -655,9 +666,10 @@ class WebToolSession:
         api_key: str,
         *,
         client: WebSearchClient | None = None,
+        billing: BillingStore | None = None,
     ) -> None:
         self._cfg = cfg
-        self._client = client or WebSearchClient(cfg, api_key)
+        self._client = client or WebSearchClient(cfg, api_key, billing=billing)
         # 本轮（一次 Agent 运行）的调用计数，由 CompositeToolProvider 在 open_sessions 时清零。
         # 单轮上限是「同一话题反复搜」最可靠的一道闸：提示词只能劝，计数能拦。
         self._turn_searches = 0

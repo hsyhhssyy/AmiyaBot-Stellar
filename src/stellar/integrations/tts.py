@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx2
 
+from stellar.core.billing import BillingAttempt, BillingMeter, BillingStore
 from stellar.core.logging import get_logger
 
 _log = get_logger(stage="tts")
@@ -120,9 +121,12 @@ class DeepSeekTTS:
         max_chars: int = 500,
         timeout_s: float = 30.0,
         poster: Poster | None = None,
+        billing: BillingStore | None = None,
+        price: float | None = None,
     ) -> None:
         self._api_key = api_key
         self._url = f"{(base_url or _DEFAULT_BASE_URL).rstrip('/')}/v1/tools/tts"
+        self._billing = BillingMeter(billing, "deepseek", api_key, self._url, {"billing_per_10k_chars": price})
         self._voice_id = voice_id or "stella"
         self._max_chars = max(0, int(max_chars))
         self._timeout_s = max(1.0, float(timeout_s))
@@ -145,10 +149,17 @@ class DeepSeekTTS:
         headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
 
         try:
-            response = await asyncio.wait_for(
-                self._post(self._url, headers, payload, self._timeout_s),
-                timeout=self._timeout_s,
-            )
+            with self._billing.attempt("tts", purpose="tts", unit=True) as charge:
+                response = await asyncio.wait_for(
+                    self._post(self._url, headers, payload, self._timeout_s),
+                    timeout=self._timeout_s,
+                )
+                status = int(getattr(response, "status_code", 0) or 0)
+                if status == 200 and getattr(response, "content", b""):
+                    quantity = billing_chars(body)
+                    charge.finish(quantity=quantity, usage={"characters": quantity})
+                elif 400 <= status < 500 and status != 408:
+                    charge.finish(status="rejected")
         except TimeoutError:
             _log.warning(f"tts timeout chars={len(body)}")
             return None
@@ -187,8 +198,11 @@ class AmiyaTTS:
         max_chars: int = 500,
         timeout_s: float = 60.0,
         poster: Poster | None = None,
+        billing: BillingStore | None = None,
+        price: float | None = None,
     ) -> None:
         self._url = f"{(base_url or _DEFAULT_BASE_URL).rstrip('/')}/tts"
+        self._billing = BillingMeter(billing, "amiya", "", self._url, {"billing_per_10k_chars": price})
         self._ref = (ref_audio_path or "").strip()
         self._prompt = (prompt_text or "").strip()
         self._max_chars = max(0, int(max_chars))
@@ -211,10 +225,16 @@ class AmiyaTTS:
             "media_type": "wav",
         }
         try:
-            response = await asyncio.wait_for(
-                self._post(self._url, {"Content-Type": "application/json"}, payload, self._timeout_s),
-                timeout=self._timeout_s,
-            )
+            with self._billing.attempt("GPT-SoVITS", purpose="tts", unit=True) as charge:
+                response = await asyncio.wait_for(
+                    self._post(self._url, {"Content-Type": "application/json"}, payload, self._timeout_s),
+                    timeout=self._timeout_s,
+                )
+                status = int(getattr(response, "status_code", 0) or 0)
+                if status == 200 and (getattr(response, "content", b"") or b"").startswith(b"RIFF"):
+                    charge.finish(quantity=len(body), usage={"characters": len(body)})
+                elif 400 <= status < 500 and status != 408:
+                    charge.finish(status="rejected")
         except TimeoutError:
             _log.warning(f"tts timeout provider=amiya chars={len(body)} budget={self._timeout_s:g}s")
             return None
@@ -257,6 +277,8 @@ class ModelVerseTTS:
         timeout_s: float = 60.0,
         poll_interval_s: float = _MV_POLL_INTERVAL_S,
         poster: Poster | None = None,
+        billing: BillingStore | None = None,
+        price: float | None = None,
         getter: Getter | None = None,
         fetcher: Fetcher | None = None,
         sleep: Sleeper | None = None,
@@ -264,6 +286,7 @@ class ModelVerseTTS:
         base = _mv_root(base_url)
         self._api_key = (api_key or "").strip()
         self._submit_url = f"{base}/v1/tasks/submit"
+        self._billing = BillingMeter(billing, "modelverse", api_key, base, {"billing_per_10k_chars": price})
         self._status_url = f"{base}/v1/tasks/status"
         self._voice_id = (voice_id or "").strip()
         self._source = voice_source if voice_source in {"preset", "custom"} else "preset"
@@ -293,7 +316,8 @@ class ModelVerseTTS:
             },
         }
         try:
-            audio = await asyncio.wait_for(self._synthesize(payload), timeout=self._timeout_s)
+            with self._billing.attempt(_MV_MODEL, purpose="tts", unit=True) as charge:
+                audio = await asyncio.wait_for(self._synthesize(payload, charge), timeout=self._timeout_s)
         except TimeoutError:
             _log.warning(f"tts timeout provider=modelverse chars={len(body)} budget={self._timeout_s:g}s")
             return None
@@ -309,7 +333,7 @@ class ModelVerseTTS:
         _log.info(f"tts ok provider=modelverse chars={len(body)} bytes={len(audio)}")
         return audio
 
-    async def _synthesize(self, payload: dict[str, Any]) -> bytes | None:
+    async def _synthesize(self, payload: dict[str, Any], charge: BillingAttempt) -> bytes | None:
         """提交 → 轮询 → 下载；外层的 ``wait_for`` 只管总时长。"""
         headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
         chars = len(payload["input"]["text"])
@@ -317,6 +341,8 @@ class ModelVerseTTS:
         response = await self._post(self._submit_url, headers, payload, self._timeout_s)
         status = int(getattr(response, "status_code", 0) or 0)
         if status != 200:
+            if 400 <= status < 500 and status != 408:
+                charge.finish(status="rejected")
             detail = str(getattr(response, "text", "") or "")[:120]
             _log.warning(f"tts modelverse rejected status={status} stage=submit chars={chars} body={detail}")
             return None
@@ -326,20 +352,25 @@ class ModelVerseTTS:
             _log.warning(f"tts modelverse no task_id chars={chars}")
             return None
 
-        urls = await self._wait(task_id, headers, chars)
+        urls = await self._wait(task_id, headers, chars, charge)
         if not urls:
             return None
         return await self._fetch(urls[0], self._timeout_s)
 
-    async def _wait(self, task_id: str, headers: dict[str, str], chars: int) -> list[str]:
+    async def _wait(self, task_id: str, headers: dict[str, str], chars: int, charge: BillingAttempt) -> list[str]:
         """轮询到 Success 返回音频链接；失败态或状态读不到都返回空列表。"""
         while True:
             response = await self._get(f"{self._status_url}?task_id={task_id}", headers, self._timeout_s)
             status = int(getattr(response, "status_code", 0) or 0)
-            output = _json_body(response).get("output") or {}
+            data = _json_body(response)
+            output = data.get("output") or {}
             state = str(output.get("task_status") or "")
 
             if state == _MV_DONE:
+                usage = data.get("usage") or output.get("usage") or {}
+                quantity = usage.get("characters", usage.get("character_count", chars)) if isinstance(usage, dict) else 0
+                quantity = quantity if isinstance(quantity, int) and quantity >= 0 else chars
+                charge.finish(quantity=quantity, usage={"characters": quantity})
                 urls = [str(url) for url in (output.get("urls") or []) if url]
                 if urls:
                     return urls

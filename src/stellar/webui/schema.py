@@ -31,6 +31,7 @@ from stellar.config.models import (
     ServerConfig,
     StickerConfig,
     StyleConfig,
+    SystemConfig,
     TTSConfig,
     WebSearchConfig,
     WebUIConfig,
@@ -515,6 +516,18 @@ LLM = Section(
             mono=True,
             advanced=True,
         ),
+        Field("billing_cache_hit", "缓存命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
+        Field("billing_cache_miss", "缓存未命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
+        Field("billing_output", "输出单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
+        Field(
+            "billing_offpeak_cache_hit", "空闲缓存命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
+        ),
+        Field(
+            "billing_offpeak_cache_miss", "空闲缓存未命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
+        ),
+        Field("billing_offpeak_output", "空闲输出单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
+        Field("billing_peak_hours", "高峰时段（北京时间）", kind="str", advanced=True),
+        Field("billing_peak_days", "高峰星期", kind="str", advanced=True),
     ),
 )
 
@@ -534,6 +547,14 @@ PROFILE_FIELD_KEYS: tuple[str, ...] = (
     "max_retries",
     "proxy_enabled",
     "proxy",
+    "billing_cache_hit",
+    "billing_cache_miss",
+    "billing_output",
+    "billing_offpeak_cache_hit",
+    "billing_offpeak_cache_miss",
+    "billing_offpeak_output",
+    "billing_peak_hours",
+    "billing_peak_days",
 )
 
 PROFILE_FIELDS: tuple[Field, ...] = tuple(item for item in LLM.fields if item.key in PROFILE_FIELD_KEYS)
@@ -981,6 +1002,7 @@ TTS = Section(
         Field("max_chars", "字符上限", kind="int", min=0, unit="字"),
         Field("timeout_s", "合成超时", kind="float", min=1, step=5, unit="秒"),
         Field("proactive_voice_prob", "接话语音概率", kind="float", min=0, max=1, step=0.1),
+        Field("billing_per_10k_chars", "语音计费单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/万字符"),
     ),
 )
 
@@ -1000,7 +1022,15 @@ LOGGING = Section(
 
 # ``llm`` 段不在系统配置里出现：模型只在「模型配置」页维护。
 # 它仍是配置文件的顶层默认模型（未绑定群的对话使用），保存路径单独放行。
+SYSTEM = Section(
+    id="system",
+    title="系统能力",
+    fields=(Field("allow_expense_query", "允许机器人查询费用"),),
+)
+
+
 SECTIONS: tuple[Section, ...] = (
+    SYSTEM,
     SECRETS,
     MCP,
     WEB,
@@ -1023,6 +1053,7 @@ SECTIONS: tuple[Section, ...] = (
 # 段 id → pydantic 模型（默认值、类型、约束与说明文字都从这里取，避免两处维护）
 SECTION_MODELS: dict[str, type[BaseModel]] = {
     "secrets": Secrets,
+    "system": SystemConfig,
     "webui": WebUIConfig,
     "bot": BotConfig,
     "ambient": AmbientConfig,

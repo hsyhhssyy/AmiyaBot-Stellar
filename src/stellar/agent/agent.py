@@ -21,6 +21,7 @@ from stellar.agent.prompt import PromptBuilder
 from stellar.agent.tools import ResolvedTool, ToolRegistry
 from stellar.config import AgentConfig, LLMConfig
 from stellar.core.contracts import (
+    SYSTEM_TOOL_SERVER,
     WEB_TOOL_SERVER,
     ChatMessage,
     EffortProfile,
@@ -254,7 +255,7 @@ class Agent:
             # kb_ok 只看「除内置 web 工具之外还有没有工具」：搜索能用不代表干员数据查得到。
             # 两者必须分开，否则知识库挂了会让模型以为数据仍可核实（或反过来）。
             available = registry.servers()
-            kb_ok = bool(available - {WEB_TOOL_SERVER})
+            kb_ok = bool(available - {WEB_TOOL_SERVER, SYSTEM_TOOL_SERVER})
             web_ok = WEB_TOOL_SERVER in available
             state.tools, state.servers = len(tools), sorted(available)
             state.kb_ok, state.web_ok = kb_ok, web_ok
@@ -275,6 +276,7 @@ class Agent:
                 group_memory=group_memory,
                 group_context=group_context,
                 web_ok=web_ok,
+                expense_ok=SYSTEM_TOOL_SERVER in available,
                 speak=speak,
                 sticker_block=sticker_block,
             )

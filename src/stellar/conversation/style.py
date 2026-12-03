@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from stellar.config import StyleConfig
+from stellar.core.billing import billing_scope
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMClient, RequestContext
 from stellar.core.logging import get_logger
 
@@ -915,7 +916,8 @@ class StyleLearner:
             return
 
         started = time.monotonic()
-        raw = await asyncio.wait_for(self._ask(samples), timeout=float(self._cfg.timeout_s))
+        with billing_scope("group", group_id, "style"):
+            raw = await asyncio.wait_for(self._ask(samples), timeout=float(self._cfg.timeout_s))
         traits = parse_traits(raw, self._cfg.blocked_words)
         if traits is None:
             # 没读懂（不是 JSON / 一个认识的键都没有）：**不要**应用空结果。

@@ -45,6 +45,7 @@ QUOTED_SELF_TEXT = "（引用了你上一条消息）"
 # 日志维度），所以给它们一个固定的伪服务端名，和真 MCP 服务并列。
 # 判定「知识库是否可用」时必须把它排除——搜索能用不代表干员数据能查到。
 WEB_TOOL_SERVER = "web"
+SYSTEM_TOOL_SERVER = "stellar_system"
 
 
 @dataclass

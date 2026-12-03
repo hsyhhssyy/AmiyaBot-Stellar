@@ -41,6 +41,14 @@ secrets:
 #    未绑定模型配置的群使用它。
 # ----------------------------------------------------------------------------
 llm:
+  billing_cache_hit: null
+  billing_cache_miss: null
+  billing_output: null
+  billing_offpeak_cache_hit: null
+  billing_offpeak_cache_miss: null
+  billing_offpeak_output: null
+  billing_peak_hours: ""
+  billing_peak_days: ""
   # 提供商：deepseek / gemini / doubao / openai / astraflow_gemini。
   # 一个开关决定三件事：
   #   1. 默认端点（base_url 留空时生效）
@@ -226,6 +234,7 @@ web:
 # 5. 语音合成（可选，默认关）
 # ----------------------------------------------------------------------------
 tts:
+  billing_per_10k_chars: null  # 元/万计费字符；留空使用内置价格表
   # 语音合成。关着时提示词里不出现 [[语音]]，一个字也不会合成。
   enabled: false
   # deepseek：云端 /v1/tools/tts，按字符计费；amiya：Amiya-TTS（GPT-SoVITS），POST /tts
@@ -255,6 +264,9 @@ tts:
 # ----------------------------------------------------------------------------
 # 6. 触发（什么样的消息算在跟它说话）
 # ----------------------------------------------------------------------------
+system:
+  allow_expense_query: false  # 只允许查询当前群或当前私聊的总费用
+
 bot:
   # 统一触发前缀，空字符串表示不校验前缀（默认）。
   # 非空时：群/频道/私聊都必须以该前缀开头才会进入 Agent（前缀会被剥离）

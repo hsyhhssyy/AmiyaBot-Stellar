@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from stellar.config import LLMConfig
+from stellar.core.billing import BillingMeter, BillingStore
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMResponse, ToolCall, ToolSpec
 from stellar.core.errors import LLMError, LLMTimeout
 from stellar.core.logging import get_logger
@@ -267,6 +268,13 @@ def _parse_usage(raw: Any) -> dict[str, int]:
         value = raw.get(source)
         if isinstance(value, int):
             usage[target] = value
+    if isinstance(cached := raw.get("cachedContentTokenCount"), int):
+        usage["cache_hit_tokens"] = cached
+        if "prompt_tokens" in usage:
+            usage["cache_miss_tokens"] = max(0, usage["prompt_tokens"] - cached)
+    if isinstance(thoughts := raw.get("thoughtsTokenCount"), int):
+        usage["reasoning_tokens"] = thoughts
+        usage["completion_tokens"] = usage.get("completion_tokens", 0) + thoughts
     return usage
 
 
@@ -359,11 +367,13 @@ class GeminiClient:
         cfg: LLMConfig | None = None,
         vision_model: str | None = None,
         proxy: str | None = None,
+        billing: BillingStore | None = None,
     ) -> None:
         self._model = model
         self._vision_model = (vision_model or "").strip() or None
         self._cfg = cfg or LLMConfig()
         self._base = (base_url or "").rstrip("/")
+        self._billing = BillingMeter(billing, self._cfg.provider, api_key, self._base, self._cfg.model_dump())
         headers = {
             "Content-Type": "application/json",
             # 两家都要：AstraFlow 认 Bearer，官方 Gemini 认 x-goog-api-key
@@ -423,10 +433,19 @@ class GeminiClient:
 
             hint: float | None = None
             try:
-                response = await asyncio.wait_for(
-                    self._client.post(url, json=request, timeout=remaining),
-                    timeout=remaining,
-                )
+                with self._billing.attempt(model, attempt, vision=has_image) as charge:
+                    response = await asyncio.wait_for(
+                        self._client.post(url, json=request, timeout=remaining),
+                        timeout=remaining,
+                    )
+                    if response.status_code == 200:
+                        try:
+                            data = response.json()
+                        except ValueError:
+                            data = None
+                        charge.finish(usage=_parse_usage(data.get("usageMetadata") if isinstance(data, dict) else None))
+                    elif 400 <= response.status_code < 500 and response.status_code != 408:
+                        charge.finish(status="rejected")
             except (TimeoutError, httpx2.TimeoutException):
                 last_error = LLMTimeout(f"Gemini 调用超时（timeout_s={timeout_s}）")
                 reason = "timeout"

@@ -611,7 +611,7 @@
             :precision="precisionOf(field)"
             :show-button="false"
             :style="{ flex: 1, minWidth: 0 }"
-            @update:value="(v) => { if (v !== null) set(v); }"
+            @update:value="(v) => { if (v !== null || field.key === 'billing_per_10k_chars') set(v); }"
           />
           <span v-if="field.unit" class="muted" style="flex: none">{{ field.unit }}</span>
         </div>

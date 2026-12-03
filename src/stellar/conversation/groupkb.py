@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from stellar.config import GroupKBConfig
+from stellar.core.billing import billing_scope
 from stellar.core.contracts import AT_ONLY_TEXT, ChatMessage, EffortProfile, LLMClient, RequestContext
 from stellar.core.logging import get_logger
 
@@ -1110,7 +1111,8 @@ class GroupKnowledge:
             return
 
         started = time.monotonic()
-        raw = await asyncio.wait_for(self._ask(batch), timeout=float(self._cfg.timeout_s))
+        with billing_scope("group", group_id, "groupkb"):
+            raw = await asyncio.wait_for(self._ask(batch), timeout=float(self._cfg.timeout_s))
         notes = parse_notes(raw, self._cfg.blocked_words)
         if notes is None:
             # 没读懂：**不要**丢掉样本，也不动旧记忆。一次跑偏的回答不该抹掉一段聊天。

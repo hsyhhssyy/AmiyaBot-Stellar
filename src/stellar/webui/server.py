@@ -43,6 +43,7 @@ from pydantic import ValidationError
 from stellar import __version__
 from stellar.config import DEFAULT_CONFIG_PATH, LLMConfig, ProfilesSection, Settings, check_config, check_profiles
 from stellar.config.models import TTS_DEFAULT_BASE_URLS, ServerConfig, WebUIConfig
+from stellar.core.billing import BillingStore
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
 from stellar.integrations.tts import ModelVerseVoiceAdmin, ModelVerseVoiceError
@@ -433,6 +434,7 @@ class _State:
     backup_dir: Path | None = None
     # 回复记录：装配根创建的同一个实例（管线写、控制台读）。None = 记录关闭。
     journal: ReplyJournal | None = None
+    billing: BillingStore | None = None
     # 实时运行态（并发占用、活跃会话数、MCP 探测结果）：由装配根注入的只读回调，
     # 控制台不反向 import 会话层，读不到也只是少一块信息。
     live: Callable[[], dict[str, Any]] | None = None
@@ -580,6 +582,29 @@ class _State:
             "recent": recent,
             "system": self._system_view(),
         }
+
+    def expenses(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        def one(key: str, default: str = "") -> str:
+            return (params.get(key) or [default])[0]
+
+        store = self.billing
+        if store is None:
+            return HTTPStatus.OK, {
+                "ok": True, "items": [], "total": 0, "cost": "0",
+                "requests": 0, "unknown": 0, "unpriced": 0, "options": {}, "keys": {},
+            }
+        try:
+            result = store.query(
+                start=one("start"), end=one("end"), group_by=one("group_by", "key_scope"),
+                filters={key: one(key) for key in (
+                    "key_id", "channel", "channel_id", "provider", "model", "purpose", "status", "billing_status",
+                )},
+                offset=_int_param(params, "offset", 0, 0, 1_000_000_000),
+                limit=_int_param(params, "limit", 100, 1, 1000),
+            )
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(exc)}
+        return HTTPStatus.OK, result
 
     def records(self, params: dict[str, list[str]]) -> dict[str, Any]:
         """回复记录列表（摘要），支持状态 / 模式 / 渠道 / 关键词过滤。"""
@@ -1062,6 +1087,14 @@ class _State:
             "max_retries": llm.get("max_retries", 2),
             "proxy_enabled": bool(llm.get("proxy_enabled", False)),
             "proxy": str(llm.get("proxy") or ""),
+            "billing_cache_hit": llm.get("billing_cache_hit"),
+            "billing_cache_miss": llm.get("billing_cache_miss"),
+            "billing_output": llm.get("billing_output"),
+            "billing_offpeak_cache_hit": llm.get("billing_offpeak_cache_hit"),
+            "billing_offpeak_cache_miss": llm.get("billing_offpeak_cache_miss"),
+            "billing_offpeak_output": llm.get("billing_offpeak_output"),
+            "billing_peak_hours": llm.get("billing_peak_hours", ""),
+            "billing_peak_days": llm.get("billing_peak_days", ""),
             "api_key": _mask(str(llm.get("api_key") or "")),
         }
 
@@ -1471,7 +1504,9 @@ class _State:
         if not llm.model:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "还没有填模型名"}
 
-        result = chat_probe(llm, api_key)
+        result = (
+            chat_probe(llm, api_key, billing=self.billing) if self.billing is not None else chat_probe(llm, api_key)
+        )
         _log.info(
             f"profile probe id={target or 'base'} model={llm.model} endpoint={result.get('endpoint')} "
             f"proxy={'on' if result.get('proxy') else 'off'} ok={result.get('ok')} "
@@ -1686,6 +1721,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self.state.group_names(ids))
         elif route == "/api/dashboard":
             self._json(HTTPStatus.OK, self.state.dashboard())
+        elif route == "/api/billing":
+            status, body = self.state.expenses(query)
+            self._json(status, body)
         elif route == "/api/records":
             self._json(HTTPStatus.OK, self.state.records(query))
         elif route == "/api/tts/voices":
@@ -1886,6 +1924,7 @@ def start_console(
     settings: Settings,
     config_path: str = DEFAULT_CONFIG_PATH,
     journal: ReplyJournal | None = None,
+    billing: BillingStore | None = None,
 ) -> ConsoleHandle | None:
     """启动配置控制台（后台线程）。失败只 warn，绝不影响机器人本体。
 
@@ -1905,6 +1944,7 @@ def start_console(
         started_at=time.time(),
         backup_dir=_backup_dir(cfg.backup_dir),
         journal=journal,
+        billing=billing,
     )
     try:
         handle = _build(state, cfg.host.strip(), cfg.port, cfg.token.strip())

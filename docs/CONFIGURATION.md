@@ -627,3 +627,8 @@ npm --prefix frontend run build
 | 配置了思考却没生效 | 写成了 `reasoning_effort: none`，或在 SDK 顶层传 `thinking` |
 | 内网 MCP 502 | `use_env_proxy` 被改成了 `true` |
 | 工具「消失」 | `tools_cache_ttl_s` 还在缓存窗口内，设 0 立刻拉新的 |
+
+
+### 费用计价与系统能力
+
+模型高级设置的 `billing_cache_hit`、`billing_cache_miss`、`billing_output` 为人民币每百万 Token 单价，`billing_offpeak_*` 为对应空闲价格。留空使用内置价格（仅 DeepSeek 官方端点），未匹配到价格时按零计。显式零不会回落。高峰时段与星期可通过 `billing_peak_hours`（如 `09:00-12:00,14:00-18:00`）及 `billing_peak_days`（如 `1,2,3,4,5`）覆盖，均按北京时间。价格覆盖作用于该模型配置的主模型和视觉模型。TTS 可设置 `tts.billing_per_10k_chars`（元/万计费字符）。`system.allow_expense_query` 默认关闭，打开后机器人只能查询当前群或当前私聊的已统计总费用，不返回 Key 或用途。

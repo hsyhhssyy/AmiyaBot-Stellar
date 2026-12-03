@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from stellar.config import LLMConfig, provider_profile
+from stellar.core.billing import BillingMeter, BillingStore, billing_scope, json_usage
 
 # 界面上的测试不该被 60s 的对话超时拖住；给一个够用的上限
 PROBE_MAX_S = 20.0
@@ -153,6 +154,7 @@ def chat_probe(
     *,
     timeout_s: float | None = None,
     opener: Any = None,
+    billing: BillingStore | None = None,
 ) -> dict[str, Any]:
     """发一次 ``max_tokens`` 极小的补全请求，返回可直出的结果。
 
@@ -212,15 +214,20 @@ def chat_probe(
             box["error"] = exc
 
     worker = threading.Thread(target=_work, name="stellar-probe", daemon=True)
+    with billing_scope("public", "", "probe"):
+        meter = BillingMeter(billing, llm.provider, api_key, endpoint, llm.model_dump())
+        charge = meter.attempt(llm.model)
     worker.start()
     worker.join(budget + _JOIN_GRACE_S)
     result["latency_ms"] = int((time.monotonic() - started) * 1000)
 
     if worker.is_alive():
+        charge.finish(status="unknown")
         result.update(message="请求超时", hint="端点没有在预算内响应：检查代理、DNS 与端点地址。")
         return result
     if "error" in box:
         status, message, hint = _failure(box["error"], _hints(llm))
+        charge.finish(status="rejected" if 400 <= status < 500 and status != 408 else "unknown")
         result.update(status=status, message=message, hint=hint)
         return result
 
@@ -230,6 +237,10 @@ def chat_probe(
         parsed = json.loads(body.decode("utf-8", errors="replace") or "{}")
     except ValueError:
         parsed = None
+    if isinstance(parsed, dict) and 200 <= status < 300:
+        charge.finish(usage=json_usage(parsed, gemini=llm.provider == "astraflow_gemini"))
+    else:
+        charge.finish(status="rejected" if 400 <= status < 500 and status != 408 else "unknown")
     reply = _reply_of(parsed)
     if reply is not None:
         result.update(ok=True, message="连接正常")

@@ -68,6 +68,7 @@ src/stellar/
 ├── core/
 │   ├── contracts.py     Protocol / dataclass，唯一契约来源
 │   ├── errors.py        异常树 + 用户可读文案
+│   ├── billing.py       永久追加的 API 费用 JSONL、价格快照与聚合
 │   ├── journal.py       回复记录：环形缓冲 + 可选 JSONL 归档 + 统计聚合
 │   └── logging.py       日志格式，自动补 session_key / stage
 ├── config/

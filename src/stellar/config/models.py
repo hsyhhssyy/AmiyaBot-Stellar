@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from stellar.core.billing import valid_schedule
 from stellar.core.contracts import EffortProfile
 
 DEFAULT_CONFIG_PATH = "config.yaml"
@@ -260,6 +261,31 @@ class LLMConfig(BaseModel):
         False,
         description="默认关闭；填了地址也要打开它才走代理。换厂商只翻这个开关，不用删地址。",
     )
+
+    billing_cache_hit: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="缓存命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_cache_miss: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="缓存未命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_output: float | None = Field(None, ge=0, allow_inf_nan=False, description="输出单价（元/百万 Token），留空回落到价格表。")
+    billing_offpeak_cache_hit: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="空闲缓存命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_offpeak_cache_miss: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="空闲缓存未命中输入单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_offpeak_output: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="空闲输出单价（元/百万 Token），留空回落到价格表。",
+    )
+    billing_peak_hours: str = Field("", description="北京时间高峰时段，如 09:00-12:00,14:00-18:00；留空使用内置规则。")
+    billing_peak_days: str = Field("", description="高峰星期（1=周一，7=周日），逗号分隔；留空使用默认规则。")
+
+    @model_validator(mode="after")
+    def _check_billing_schedule(self) -> LLMConfig:
+        if not valid_schedule(self.billing_peak_hours, self.billing_peak_days):
+            raise ValueError("计费高峰时段或星期格式错误")
+        return self
 
     @property
     def effective_proxy(self) -> str | None:
@@ -915,6 +941,7 @@ class TTSConfig(BaseModel):
     # provider=amiya 的参考音（相对服务端工作目录）与它的逐字文本
     ref_audio_path: str = ""
     prompt_text: str = ""
+    billing_per_10k_chars: float | None = Field(None, ge=0, allow_inf_nan=False, description="元/万计费字符，留空回落到内置价格表。")
     # 单次合成的字符上限（DeepSeek 侧上限是 1 万计费字符，汉字算 2 个）
     max_chars: int = Field(500, ge=0)
     # 主动接话改用语音（替代文字）的概率；0 = 关闭
@@ -935,9 +962,14 @@ class TTSConfig(BaseModel):
         return (value or "").strip() or None
 
 
+class SystemConfig(BaseModel):
+    allow_expense_query: bool = Field(False, description="允许机器人查询当前群或当前私聊的累计费用，不暴露 Key 或调用用途。")
+
+
 class BehaviorConfig(BaseModel):
     """``config.yaml`` 的全部行为参数（缺字段自动取默认值）。"""
 
+    system: SystemConfig = Field(default_factory=SystemConfig)
     bot: BotConfig = Field(default_factory=BotConfig)
     ambient: AmbientConfig = Field(default_factory=AmbientConfig)
     style: StyleConfig = Field(default_factory=StyleConfig)

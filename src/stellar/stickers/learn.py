@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from stellar.config.models import StickerConfig
+from stellar.core.billing import billing_scope
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMClient
 from stellar.core.errors import (
     STICKER_LEARN_BAD_RESPONSE,
@@ -322,13 +323,16 @@ class StickerLearner:
             timeout_s = await asyncio.to_thread(self._start_attempt, sid, token, generation)
             if timeout_s is None:
                 return
+            record = await asyncio.to_thread(self.store.get, sid)
+            group = record.origin_group if record else ""
             error, multimodal = "", False
             try:
-                response = await asyncio.wait_for(
-                    llm.complete([ChatMessage("system", _PROMPT), ChatMessage("user", images=[data_url])],
-                                 [], timeout_s=timeout_s, effort=EffortProfile(thinking="disabled")),
-                    timeout=timeout_s,
-                )
+                with billing_scope("group" if group else "public", group, "sticker"):
+                    response = await asyncio.wait_for(
+                        llm.complete([ChatMessage("system", _PROMPT), ChatMessage("user", images=[data_url])],
+                                     [], timeout_s=timeout_s, effort=EffortProfile(thinking="disabled")),
+                        timeout=timeout_s,
+                    )
             except (TimeoutError, LLMTimeout):
                 error = STICKER_LEARN_TIMEOUT
             except Exception as exc:
