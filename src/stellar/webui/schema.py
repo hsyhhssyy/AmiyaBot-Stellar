@@ -516,16 +516,27 @@ LLM = Section(
             mono=True,
             advanced=True,
         ),
-        Field("billing_cache_hit", "缓存命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
-        Field("billing_cache_miss", "缓存未命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
+        Field(
+            "billing_cache_hit", "缓存命中输入单价",
+            kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
+        ),
+        Field(
+            "billing_cache_miss", "缓存未命中输入单价",
+            kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
+        ),
         Field("billing_output", "输出单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
         Field(
-            "billing_offpeak_cache_hit", "空闲缓存命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
+            "billing_offpeak_cache_hit", "空闲缓存命中输入单价",
+            kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
         ),
         Field(
-            "billing_offpeak_cache_miss", "空闲缓存未命中输入单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
+            "billing_offpeak_cache_miss", "空闲缓存未命中输入单价",
+            kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
         ),
-        Field("billing_offpeak_output", "空闲输出单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token"),
+        Field(
+            "billing_offpeak_output", "空闲输出单价",
+            kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
+        ),
         Field("billing_peak_hours", "高峰时段（北京时间）", kind="str", advanced=True),
         Field("billing_peak_days", "高峰星期", kind="str", advanced=True),
     ),
@@ -1002,7 +1013,10 @@ TTS = Section(
         Field("max_chars", "字符上限", kind="int", min=0, unit="字"),
         Field("timeout_s", "合成超时", kind="float", min=1, step=5, unit="秒"),
         Field("proactive_voice_prob", "接话语音概率", kind="float", min=0, max=1, step=0.1),
-        Field("billing_per_10k_chars", "语音计费单价", kind="float", min=0, step=0.000001, advanced=True, unit="元/万字符"),
+        Field(
+            "billing_per_10k_chars", "语音计费单价",
+            kind="float", min=0, step=0.000001, advanced=True, unit="元/万字符",
+        ),
     ),
 )
 

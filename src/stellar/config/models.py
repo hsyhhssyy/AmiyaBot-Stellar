@@ -268,7 +268,9 @@ class LLMConfig(BaseModel):
     billing_cache_miss: float | None = Field(
         None, ge=0, allow_inf_nan=False, description="缓存未命中输入单价（元/百万 Token），留空回落到价格表。",
     )
-    billing_output: float | None = Field(None, ge=0, allow_inf_nan=False, description="输出单价（元/百万 Token），留空回落到价格表。")
+    billing_output: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="输出单价（元/百万 Token），留空回落到价格表。",
+    )
     billing_offpeak_cache_hit: float | None = Field(
         None, ge=0, allow_inf_nan=False, description="空闲缓存命中输入单价（元/百万 Token），留空回落到价格表。",
     )
@@ -941,7 +943,9 @@ class TTSConfig(BaseModel):
     # provider=amiya 的参考音（相对服务端工作目录）与它的逐字文本
     ref_audio_path: str = ""
     prompt_text: str = ""
-    billing_per_10k_chars: float | None = Field(None, ge=0, allow_inf_nan=False, description="元/万计费字符，留空回落到内置价格表。")
+    billing_per_10k_chars: float | None = Field(
+        None, ge=0, allow_inf_nan=False, description="元/万计费字符，留空回落到内置价格表。",
+    )
     # 单次合成的字符上限（DeepSeek 侧上限是 1 万计费字符，汉字算 2 个）
     max_chars: int = Field(500, ge=0)
     # 主动接话改用语音（替代文字）的概率；0 = 关闭
@@ -963,7 +967,9 @@ class TTSConfig(BaseModel):
 
 
 class SystemConfig(BaseModel):
-    allow_expense_query: bool = Field(False, description="允许机器人查询当前群或当前私聊的累计费用，不暴露 Key 或调用用途。")
+    allow_expense_query: bool = Field(
+        False, description="允许机器人查询当前群或当前私聊的累计费用，不暴露 Key 或调用用途。",
+    )
 
 
 class BehaviorConfig(BaseModel):

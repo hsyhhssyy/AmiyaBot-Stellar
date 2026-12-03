@@ -368,7 +368,9 @@ class ModelVerseTTS:
 
             if state == _MV_DONE:
                 usage = data.get("usage") or output.get("usage") or {}
-                quantity = usage.get("characters", usage.get("character_count", chars)) if isinstance(usage, dict) else 0
+                quantity = (
+                    usage.get("characters", usage.get("character_count", chars)) if isinstance(usage, dict) else 0
+                )
                 quantity = quantity if isinstance(quantity, int) and quantity >= 0 else chars
                 charge.finish(quantity=quantity, usage={"characters": quantity})
                 urls = [str(url) for url in (output.get("urls") or []) if url]
