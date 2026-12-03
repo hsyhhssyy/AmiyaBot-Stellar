@@ -593,8 +593,9 @@ npm --prefix frontend run build
 ```
 
 - 路由是 hash（`#/config`），刷新保持当前视图。主题默认跟随系统，也可手动切换，选择存在 `localStorage`。
-- 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项→分段按钮、
-  更多选项→下拉、`tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
+- 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项默认用分段按钮、
+  更多选项或 `dropdown=True`（如语音合成方式的长选项名）用下拉，避免控件超出列宽；
+  `tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
   「已设置 · 尾号」+ 清除。
 - 选项不在配置枚举里、而来自运行时数据的字段写 `options_from`（目前只有 `profiles`：
   `stickers.learn_profile` 从 `profiles.items` 取候选，控制台在 `/api/config` 的

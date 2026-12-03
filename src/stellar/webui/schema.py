@@ -54,6 +54,8 @@ class Field:
     option_labels: tuple[str, ...] = ()
     # 选项来自运行时数据而不是配置枚举：目前只有 ``profiles``（模型配置 ID 列表）
     options_from: str = ""
+    # 选项文案较长时固定用下拉，避免分段按钮撑出字段列
+    dropdown: bool = False
     # 仅当同段某字段等于给定值时才显示：("provider", "deepseek")
     show_if: tuple[str, str] | None = None
     advanced: bool = False
@@ -945,6 +947,7 @@ TTS = Section(
             kind="select",
             options=("deepseek", "amiya", "modelverse"),
             option_labels=("DeepSeek", "Amiya-TTS", "IndexTTS-2.5"),
+            dropdown=True,
         ),
         Field("api_key", "合成 Key", kind="secret", advanced=True),
         Field("base_url", "TTS 端点", kind="str", mono=True, wide=True, advanced=True),
@@ -1155,6 +1158,7 @@ def _field_payload(
         "options": list(item.options),
         "option_labels": list(item.option_labels),
         "options_from": item.options_from,
+        "dropdown": item.dropdown,
         "show_if": (
             {"path": f"{path.rsplit('.', 1)[0]}.{item.show_if[0]}", "value": item.show_if[1]}
             if item.show_if

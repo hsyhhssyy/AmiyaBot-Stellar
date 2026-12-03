@@ -860,6 +860,9 @@ def test_tts_form_shows_fields_per_provider() -> None:
     assert fields["speed"]["show_if"] == {"path": "tts.provider", "value": "modelverse"}
     assert fields["provider"]["show_if"] is None
     assert list(fields["provider"]["options"]) == ["deepseek", "amiya", "modelverse"]
+    assert fields["provider"]["dropdown"] is True
+    assert fields["provider"]["kind"] == "select"
+    assert fields["provider"]["option_labels"] == ["DeepSeek", "Amiya-TTS", "IndexTTS-2.5"]
 
 
 # ---------------------------------------------------------------------------

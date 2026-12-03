@@ -617,7 +617,7 @@
         </div>
 
         <n-radio-group
-          v-else-if="field.kind === 'select' && !field.options_from && optionList(field).length <= 4"
+          v-else-if="field.kind === 'select' && !field.dropdown && !field.options_from && optionList(field).length <= 4"
           :value="text"
           @update:value="set"
         >
