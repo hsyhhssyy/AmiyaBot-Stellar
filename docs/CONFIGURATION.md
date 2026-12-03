@@ -267,7 +267,7 @@ profiles:
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `false` | 关掉 = 不注册工具、不注入提示词、零成本。打开前确认 key 可用 |
-| `api_key` | 空 | 搜索专用 DeepSeek key；**`enabled: true` 时必填**，不复用 `llm.api_key`（搜索是 DeepSeek 专属接口，与主模型无关） |
+| `api_key` | 空 | 搜索专用 DeepSeek key；**`enabled: true` 时必填**，不复用 `llm.api_key`（搜索是 DeepSeek 专属接口，与主模型无关）；在系统配置 → 联网搜索 → DeepSeek 搜索 API Key 填写 |
 | `base_url` | `https://api.deepseek.com` | 只换域名；路径固定 `/v1/tools/{search,fetch}` |
 | `count` | `5` | 单次返回条数（1–50）。**不影响计费**，只影响上下文体积 |
 | `need_content` | `false` | 是否连正文一起返回：更贵更慢，只在摘要不够时开 |

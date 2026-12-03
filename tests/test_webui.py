@@ -4,8 +4,8 @@
 
 1. ``config.yaml`` 的注释逐字节不变（文本级补丁，不是 dump 整棵树）；
 2. 凭据只以「已设置 · 尾号」出现，明文永不出现在接口响应里；
-3. 保存前的校验与 ``load_settings`` 完全同源（``check_config``），
-   不会出现「网页说没事、启动报错」这种最难查的偏差。
+3. 保存前的校验与 ``load_settings`` 同源（``check_config``）；首次分步配置时，
+   未改动段落的既有缺失项不阻塞保存，但仍报告全部待修正项，启动校验保持严格。
 """
 
 from __future__ import annotations
@@ -270,6 +270,15 @@ def test_llm_is_managed_by_model_page() -> None:
     assert {"provider", "api_key", "base_url", "model", "temperature", "thinking", "reasoning_effort"} <= keys
 
 
+def test_search_key_is_a_visible_secret_field() -> None:
+    section = next(item for item in describe() if item["id"] == "web")
+    field = next(item for item in section["fields"] if item["key"] == "api_key")
+    assert field["kind"] == "secret"
+    assert field["advanced"] is False
+    assert field["show_if"] is None
+    assert "DeepSeek" in field["label"]
+
+
 def test_schema_defaults_are_valid() -> None:
     """字段表里声明的 key 必须都能在模型上取到默认值。"""
     defaults = field_defaults()
@@ -340,6 +349,82 @@ def test_save_allows_llm_path_even_though_it_is_hidden(work_dir: Path) -> None:
 
     assert status == 200 and body["ok"] is True
     assert yaml.safe_load(path.read_text(encoding="utf-8"))["llm"]["model"] == "deepseek-chat"
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ("llm", "secrets", "mcp"),
+        ("llm", "mcp", "secrets"),
+        ("secrets", "llm", "mcp"),
+        ("secrets", "mcp", "llm"),
+        ("mcp", "llm", "secrets"),
+        ("mcp", "secrets", "llm"),
+    ],
+)
+def test_save_initial_config_in_any_order(work_dir: Path, order: tuple[str, ...]) -> None:
+    body = (
+        SAMPLE.replace('qq_appid: "102000001"', 'qq_appid: ""')
+        .replace('qq_client_secret: "secret-value-1234"', 'qq_client_secret: ""')
+        .replace('api_key: "sk-abcdefgh12345678"', 'api_key: ""')
+        .replace('model: "deepseek-flash"', 'model: ""')
+        .replace('url: "http://127.0.0.1:9000/mcp"', 'url: ""')
+    )
+    path = _write(work_dir, body)
+    state = _state(path)
+    values = {
+        "llm": {"llm.model": "deepseek-chat", "llm.api_key": "sk-test"},
+        "secrets": {"secrets.qq_appid": "102000001", "secrets.qq_client_secret": "test-secret"},
+        "mcp": {},
+    }
+
+    for index, section in enumerate(order):
+        servers = [{"_origin": 0, "url": "http://127.0.0.1:9000/mcp"}] if section == "mcp" else None
+        status, body = state.save(values[section], servers, force=False)
+        assert status == 200 and body["ok"] is True and body["changed"], body
+        updated = yaml.safe_load(path.read_text(encoding="utf-8"))
+        missing, invalid, settings = check_config(updated, quiet=True)
+        assert body["issues"] == console._collect_issues(missing, invalid)
+        assert (settings is not None) == (index == len(order) - 1)
+
+    assert updated["llm"]["model"] == "deepseek-chat"
+    assert updated["llm"]["api_key"] == "sk-test"
+    assert updated["secrets"]["qq_appid"] == "102000001"
+    assert updated["secrets"]["qq_client_secret"] == "test-secret"
+    assert updated["mcp"]["servers"][0]["url"] == "http://127.0.0.1:9000/mcp"
+
+
+@pytest.mark.parametrize(
+    ("changes", "error_path"),
+    [
+        ({"llm.model": ""}, "llm.model"),
+        ({"llm.max_tokens": -1}, "llm.max_tokens"),
+        ({"llm.thinking": "invalid"}, "llm.thinking"),
+        ({"webui.host": "0.0.0.0"}, "webui.token"),
+    ],
+)
+def test_save_initial_config_still_rejects_invalid_changes(
+    work_dir: Path, changes: dict[str, object], error_path: str
+) -> None:
+    raw = yaml.safe_load(SAMPLE)
+    raw["secrets"]["qq_appid"] = raw["secrets"]["qq_client_secret"] = ""
+    raw["mcp"]["servers"][0]["url"] = ""
+    path = _write(work_dir, yaml.safe_dump(raw, allow_unicode=True))
+    before = path.read_text(encoding="utf-8")
+    status, body = _state(path).save(changes, None, force=False)
+    assert status == 422 and body["ok"] is False
+    assert any(issue["path"] == error_path for issue in body["issues"]), body
+    assert not any(issue["path"].startswith("secrets.") for issue in body["issues"])
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_save_existing_invalid_other_section_still_requires_force(work_dir: Path) -> None:
+    raw = yaml.safe_load(SAMPLE)
+    raw["ambient"]["cooldown_s"] = -5
+    path = _write(work_dir, yaml.safe_dump(raw, allow_unicode=True))
+    status, body = _state(path).save({"llm.model": "deepseek-chat"}, None, force=False)
+    assert status == 422
+    assert any(issue["path"] == "ambient.cooldown_s" for issue in body["issues"])
 
 
 def test_save_rejects_unknown_path(work_dir: Path) -> None:

@@ -555,12 +555,7 @@ WEB = Section(
     title="联网搜索",
     fields=(
         Field("enabled", "启用联网"),
-        Field(
-            "api_key",
-            "搜索 Key",
-            kind="secret",
-            advanced=True,
-        ),
+        Field("api_key", "DeepSeek 搜索 API Key", kind="secret"),
         Field("base_url", "搜索端点", kind="str", mono=True, wide=True),
         Field("count", "单次条数", kind="int", min=1, max=50, unit="条"),
         Field("need_content", "带回网页正文"),

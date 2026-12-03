@@ -283,6 +283,25 @@ def _collect_issues(missing: list[str], invalid: list[str]) -> list[dict[str, st
     return issues
 
 
+def _save_blockers(
+    raw: dict[str, Any], issues: list[dict[str, str]], sections: set[str]
+) -> list[dict[str, str]]:
+    """未改动的其他段落可以暂缺必填项，但本次改动和非法配置仍须校验。"""
+    missing, invalid, _ = check_config(raw, quiet=True)
+    previous = _collect_issues(missing, invalid)
+    blockers: list[dict[str, str]] = []
+    for issue in issues:
+        path = issue["path"]
+        # MCP 地址留空在启动期归入 invalid；它与缺凭据一样是首次配置尚未完成。
+        pending = issue["level"] == "missing" or (
+            re.fullmatch(r"mcp\.servers\[\d+\]\.url", path) is not None
+            and issue["message"].startswith("必填（")
+        )
+        if not pending or not path or path.split(".", 1)[0] in sections or issue not in previous:
+            blockers.append(issue)
+    return blockers
+
+
 def _next_profile_id(used: set[str]) -> str:
     """给新建的模型配置分配 ``p1`` / ``p2``…；只保证本次提交内不重复。"""
     index = 1
@@ -961,11 +980,16 @@ class _State:
             missing, invalid, _ = check_config(merged, quiet=True)
             issues = _collect_issues(missing, invalid)
             if issues and not force:
-                return HTTPStatus.UNPROCESSABLE_ENTITY, {
-                    "ok": False,
-                    "message": "按启动期的规则校验没通过；确认要写进去可以强制保存",
-                    "issues": issues,
-                }
+                sections = {path.partition(".")[0] for path in values}
+                if servers is not None:
+                    sections.add("mcp")
+                blockers = _save_blockers(raw, issues, sections)
+                if blockers:
+                    return HTTPStatus.UNPROCESSABLE_ENTITY, {
+                        "ok": False,
+                        "message": "按启动期的规则校验没通过；确认要写进去可以强制保存",
+                        "issues": blockers,
+                    }
 
             document = ConfigDocument(text)
             wrote: list[str] = []

@@ -298,7 +298,12 @@
               return;
             }
             editing.open = false;
-            S.toast(data.changed ? "默认模型已写入 config.yaml" : "没有需要写入的改动", data.changed ? "success" : "info");
+            const pendingIssues = (data.issues || []).length;
+            if (data.changed && pendingIssues) {
+              S.toast("默认模型已写入 config.yaml", "warning", `还有 ${pendingIssues} 项配置待修正`);
+            } else {
+              S.toast(data.changed ? "默认模型已写入 config.yaml" : "没有需要写入的改动", data.changed ? "success" : "info");
+            }
             await load();
             await S.bootstrap();
             return;

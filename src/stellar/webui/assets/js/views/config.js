@@ -343,6 +343,8 @@
       function saveToast(title, data) {
         const reload = data.reload || {};
         const backup = data.backup ? " · 备份在 config.yaml.bak" : "";
+        const pendingIssues = (data.issues || []).length;
+        if (pendingIssues) return S.toast(title, "warning", `还有 ${pendingIssues} 项配置待修正${backup}`);
         if (!reload.available) return S.toast(title, "success", `重启进程后生效${backup}`);
         if (!reload.ok) return S.toast(title, "warning", `${reload.message || "改动已写入文件，重启后生效"}${backup}`);
         const hot = (reload.hot || []).length;
@@ -525,7 +527,7 @@
             title="有配置项会让下次启动失败"
           >
             <div class="row row-wrap">
-              <span>{{ totalIssues }} 项需要修正，保存前请先补齐。</span>
+              <span>{{ totalIssues }} 项配置待修正，补齐后才能正常启动。</span>
               <n-button text type="warning" size="tiny" @click="issuesOpen = !issuesOpen">
                 {{ issuesOpen ? '收起' : '看看是哪些' }}
               </n-button>
