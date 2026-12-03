@@ -72,6 +72,14 @@ make logs                            # 跟日志
 | 运行期数据 | 命名卷 `stellar-data`（`/app/data` 下的会话记忆、旁听窗口、群风格、群记忆、表情库与回复记录）。不挂卷则重建容器后全部丢失 |
 | 8086 端口 | 媒体服务只绑容器内 `127.0.0.1`，不需要 `ports`；要对外先把 `media.host` 改 `0.0.0.0` |
 
+### 发布到 GHCR
+
+`main` 收到推送时，GitHub Actions 使用根目录的 Dockerfile 构建 `linux/amd64` 镜像，并以仓库自带的 `GITHUB_TOKEN` 发布到 `ghcr.io/<所有者>/<仓库名>`（均为小写）。
+每次发布生成 `latest` 和 `sha-<完整提交 SHA>` 两个标签，固定部署版本时使用后者。
+
+上游和 fork 各自从自己的 `main` 发布。两边都要包含此工作流，fork 首次使用时在仓库的 **Actions** 页启用工作流。
+需要手动发布时，在 **Actions → Publish to GHCR → Run workflow** 选择 `main`。
+
 ## 配置控制台
 
 进程启动后同时监听一个网页控制台：<http://127.0.0.1:8787>。它能在网页上修改 `config.yaml`
