@@ -415,6 +415,19 @@ def test_save_creates_missing_qq_and_model_sections(work_dir: Path) -> None:
     assert data["llm"] == {"model": "deepseek-chat", "api_key": "sk-test"}
 
 
+def test_save_expense_query_setting_after_upgrade(work_dir: Path) -> None:
+    path = _write(work_dir)
+    state = _state(path)
+    assert "system" not in yaml.safe_load(SAMPLE)
+
+    for enabled in (True, False):
+        status, body = state.save({"system.allow_expense_query": enabled}, None, force=False)
+        assert status == 200 and body["ok"] and body["changed"], body
+        updated = path.read_text(encoding="utf-8")
+        assert updated.startswith(SAMPLE)
+        assert yaml.safe_load(updated)["system"] == {"allow_expense_query": enabled}
+
+
 @pytest.mark.parametrize(
     "mcp", ["", "mcp: {} # empty\n", "mcp:\n  auth_token: demo # token\n", "mcp:\n  servers: [] # list\n"]
 )
