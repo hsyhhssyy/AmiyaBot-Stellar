@@ -102,6 +102,25 @@ networks:
 两个细节：`resources/` 属主要改成容器内 `1000:1000`；`docker compose down` 删掉
 `amiya-stellar_default` 后，MCP 会因网络缺失重启失败，先把机器人那栈起回来。
 
+## 日常更新
+
+线上代码是 git 检出（`/opt/amiya-stellar`），不从本机整目录覆盖。发布一条命令：
+
+```bash
+make deploy        # 等价于 ./scripts/deploy.sh
+```
+
+它依次做四件事：本地工作区必须干净（有未提交改动直接拒绝并列出）→ `git push` →
+远端 `git fetch && git reset --hard origin/main` → `docker compose build && up -d`，
+最后打印容器状态与 QQ 连接行；容器陷入 Restarting 时把日志甩出来并以非零退出。
+
+- `config.yaml` 在 `.gitignore` 里，`reset --hard` 不会覆盖它——线上凭据、MCP 地址
+  与本机可以不同。改线上配置直接改文件后 `docker compose restart stellar`，或走控制台。
+- 只重建不推送：`STELLAR_SKIP_PUSH=1 make deploy`；发布指定分支或 tag：
+  `STELLAR_BRANCH=v1.2.0 make deploy`，这也是回滚方式。
+- 依赖层有缓存，日常只改 `src/` 时构建是几十秒级；`pyproject.toml` 变了才会重装依赖，
+  脚本默认走 `pypi.org`（海外机别用阿里云源）。
+
 ## 配置控制台
 
 进程启动后同时监听一个网页控制台：<http://127.0.0.1:8787>。它能在网页上修改 `config.yaml`
