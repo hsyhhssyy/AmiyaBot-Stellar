@@ -202,6 +202,52 @@ async def test_send_chunks_stops_on_failure() -> None:
     assert channel.sent == ["一"]
 
 
+async def test_send_chunks_reports_each_delivery() -> None:
+    """逐条回调是回复记录「第几条发出去了」的唯一来源。"""
+    channel = ListReplyChannel()
+    seen: list[tuple[int, int, str, bool]] = []
+
+    sent = await send_chunks(
+        channel,
+        make_ctx(),
+        ["一", "二"],
+        0.0,
+        on_sent=lambda index, total, chunk, ok, ms: seen.append((index, total, chunk, ok)),
+    )
+
+    assert sent == 2
+    assert seen == [(0, 2, "一", True), (1, 2, "二", True)]
+
+
+async def test_send_chunks_reports_failed_delivery() -> None:
+    """失败的那一条也要回调：记录里看不出「停在第几条」就等于没记。"""
+    channel = _FlakyChannel(fail_at=2)
+    seen: list[tuple[int, bool]] = []
+
+    await send_chunks(
+        channel,
+        make_ctx(),
+        ["一", "二", "三"],
+        0.0,
+        on_sent=lambda index, total, chunk, ok, ms: seen.append((index, ok)),
+    )
+
+    assert seen == [(0, True), (1, False)]
+
+
+async def test_send_chunks_callback_error_does_not_break_sending() -> None:
+    """回调是旁路：它抛异常不能改变「发了几条」。"""
+    channel = ListReplyChannel()
+
+    def boom(index, total, chunk, ok, ms):
+        raise RuntimeError("回调坏了")
+
+    sent = await send_chunks(channel, make_ctx(), ["一", "二"], 0.0, on_sent=boom)
+
+    assert sent == 2
+    assert channel.sent == ["一", "二"]
+
+
 async def test_list_reply_channel_joined_helper() -> None:
     """``ListReplyChannel.joined`` 便于把多条拼回一条断言。"""
     channel = ListReplyChannel()

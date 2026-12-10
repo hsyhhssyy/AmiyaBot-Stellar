@@ -608,3 +608,28 @@ async def test_private_chat_ignores_binding_chain(
 
     assert channel.sent[0] == "默认模型答的"
     assert primary.llm.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# 屏蔽用户：主链路的兜底
+# ---------------------------------------------------------------------------
+
+
+async def test_blocked_user_gets_no_reply(
+    make_agent: Callable[..., Agent],
+    make_pipeline: Callable[..., Any],
+    channel: ListReplyChannel,
+    tmp_path,
+) -> None:
+    """网关已经挡过一刀，主链路自己也要挡：引用/命令等旁路不该绕过屏蔽。"""
+    from stellar.config import Blocklist
+
+    store = Blocklist(tmp_path / "group-block")
+    store.set_level("12345", "u1", "ignore")
+    llm = _happy_llm()
+    pipeline = make_pipeline(make_agent(llm), blocklist=store)
+
+    await pipeline.handle(make_ctx())
+
+    assert channel.sent == []
+    assert llm.call_count == 0, "被屏蔽的人不该产生任何模型调用"

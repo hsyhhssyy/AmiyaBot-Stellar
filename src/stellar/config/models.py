@@ -44,6 +44,21 @@ OPTIONAL_FIELD_HINTS: dict[str, str] = {
 
 FIELD_HINTS: dict[str, str] = {**REQUIRED_FIELD_HINTS, **OPTIONAL_FIELD_HINTS}
 
+# 模型预设的消费角色：配置、装配、控制台都从这里取，新增角色只改这一处。
+# ``chat`` 是用户看得见的对话（可被群绑定覆盖）；``join_prefilter`` 是后台调用，
+# 可以单独指到便宜模型而不影响回复质量。
+# 表情包打标不进这里：它是全局唯一的业务配置（``stickers.learn_profile``），
+# 不跟着组合或群换模型。
+ROLE_CHAT = "chat"
+ROLE_JOIN_PREFILTER = "join_prefilter"
+# 只登记**已经接线**的角色：配置里能填的每一个都必须真的改变行为，
+# 否则用户改了配置、系统没反应，比没有这个字段更糟。
+LLM_ROLES: tuple[str, ...] = (ROLE_CHAT, ROLE_JOIN_PREFILTER)
+ROLE_LABELS: dict[str, str] = {
+    ROLE_CHAT: "对话",
+    ROLE_JOIN_PREFILTER: "接话预筛",
+}
+
 # 思考强度：官方 OpenAI 格式只接受 low / high / max。
 # minimal / medium / xhigh / ultra 是文档列出的兼容别名，服务端会映射到这三档——
 # 我们提前映射，让发出去的请求体始终是合法值。
@@ -261,6 +276,18 @@ class LLMConfig(BaseModel):
         False,
         description="默认关闭；填了地址也要打开它才走代理。换厂商只翻这个开关，不用删地址。",
     )
+    # 只有 astraflow_gemini 认它：把稳定段建成显式缓存，之后按 cache_id 复用。
+    # 缓存与 tools 互斥（带缓存就不能带函数声明），所以只在无工具调用时生效。
+    cache: bool = Field(
+        False,
+        description="Gemini 显式缓存：复用稳定提示词前缀。只对 astraflow_gemini 生效。",
+    )
+    cache_ttl_s: float = Field(
+        3600.0,
+        ge=60.0,
+        le=604800.0,
+        description="缓存有效期（秒），60 秒起、最长 7 天；到期前会自动续期。",
+    )
 
     billing_cache_hit: float | None = Field(
         None, ge=0, allow_inf_nan=False, description="缓存命中输入单价（元/百万 Token），留空回落到价格表。",
@@ -359,8 +386,20 @@ class LLMConfig(BaseModel):
         return EffortProfile(thinking=thinking, reasoning_effort=effort)
 
 
+def _profile_id(value: Any, what: str) -> str:
+    """id 会写进绑定关系：不能带空白，也不该长到塞不进界面。"""
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return ""
+    if any(char.isspace() for char in text):
+        raise ValueError(f"{what} id 不能包含空白")
+    if len(text) > 32:
+        raise ValueError(f"{what} id 最多 32 个字符")
+    return text
+
+
 class LLMProfile(BaseModel):
-    """一套可切换的模型配置（界面上的「模型配置」）。
+    """一套模型参数（界面上的「模型预设」）。
 
     ``llm`` 是**完整**的 :class:`LLMConfig`，但 ``api_key`` 留空表示复用顶层
     ``llm.api_key``：同一家厂商换模型时只需要改 ``model``。端点跟着 ``provider``
@@ -377,15 +416,64 @@ class LLMProfile(BaseModel):
     @field_validator("id", mode="before")
     @classmethod
     def _check_id(cls, value: Any) -> str:
-        """id 写进绑定关系，不能带空白，也不该长到塞不进界面。"""
-        text = "" if value is None else str(value).strip()
-        if not text:
-            return ""
-        if any(char.isspace() for char in text):
-            raise ValueError("模型配置 id 不能包含空白")
-        if len(text) > 32:
-            raise ValueError("模型配置 id 最多 32 个字符")
-        return text
+        return _profile_id(value, "模型预设")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _blank_name(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+
+class RoleBindings(BaseModel):
+    """角色 → 模型预设 id：一套组合里每个角色用哪套模型。
+
+    留空表示「沿用上一层」：群绑定的组合 → 生效组合 → 顶层 ``llm``。
+    所以一套组合可以只写 ``chat``，后台角色自动跟着生效组合走。
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    chat: str = ""
+    join_prefilter: str = ""
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _blank_text(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+    def get(self, role: str) -> str:
+        """按角色取模型预设 id；未知角色返回空串（不抛，配置写错不该拦住启动）。"""
+        return str(getattr(self, role, "") or "")
+
+    def bound(self) -> list[tuple[str, str]]:
+        """已绑定的 ``(角色, 模型预设 id)``，按 :data:`LLM_ROLES` 的顺序。"""
+        return [(role, self.get(role)) for role in LLM_ROLES if self.get(role)]
+
+    def values(self) -> set[str]:
+        """这套组合里所有非空的模型预设 id。"""
+        return {profile_id for _, profile_id in self.bound()}
+
+    def merged_over(self, fallback: RoleBindings) -> RoleBindings:
+        """自己没填的角色沿用 ``fallback``；填了的覆盖它。"""
+        return RoleBindings(**{role: self.get(role) or fallback.get(role) for role in LLM_ROLES})
+
+
+class RolePreset(BaseModel):
+    """一套「角色配置预设」：模型组合，例如 Gemini 对话 + DeepSeek 打标。
+
+    群绑定的是它，不是单个模型：换一套组合就能整体换掉一个群的模型搭配。
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = ""
+    name: str = ""
+    roles: RoleBindings = Field(default_factory=RoleBindings)
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _check_id(cls, value: Any) -> str:
+        return _profile_id(value, "角色预设")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -394,85 +482,203 @@ class LLMProfile(BaseModel):
 
 
 class GroupBinding(BaseModel):
-    """一个群使用哪几套模型配置：按顺序兜底，前面调用失败就用下一档。
+    """一个群绑一套角色配置预设；调用失败由链尾的默认模型接手。
 
-    ``profile`` 是旧版单值写法，读到时并进 ``profiles``；新配置只写 ``profiles``。
-    链尾没写默认模型也没关系——解析时总会补上，它是最后一道网。
+    不做「多套组合依次兜底」：那需要用户预判模型先后，而真正的失败回落
+    交给默认模型这一档就够了。旧配置里的多档链在读进来时只保留第一档。
     """
 
     model_config = ConfigDict(extra="ignore")
 
     # QQ 群号（框架事件里的 group_openid / channel_id）
     group: str = ""
-    # 主模型 → 兜底模型，按顺序尝试
-    profiles: list[str] = Field(default_factory=list)
-    profile: str = ""
+    # 这套群用哪套角色组合；留空 = 默认组合
+    preset: str = ""
 
-    @field_validator("group", "profile", mode="before")
+    @field_validator("group", "preset", mode="before")
     @classmethod
     def _blank_text(cls, value: Any) -> str:
         return "" if value is None else str(value).strip()
 
-    @field_validator("profiles", mode="before")
-    @classmethod
-    def _clean_chain(cls, value: Any) -> list[str]:
-        """空值归一为空链；单个字符串也接受（手写 YAML 容易写成标量）。"""
-        if value is None:
-            return []
-        if isinstance(value, str):
-            value = [value]
-        if not isinstance(value, (list, tuple)):
-            return []
-        return [str(item).strip() for item in value if str(item).strip()]
-
-    @model_validator(mode="after")
-    def _merge_legacy(self) -> GroupBinding:
-        if self.profile and not self.profiles:
-            self.profiles = [self.profile]
-        return self
-
 
 class ProfilesSection(BaseModel):
-    """``profiles`` 段：多套模型配置 + 默认选择 + 群绑定。
+    """``profiles`` 段：模型预设表 + 角色组合表 + 群级绑定。
 
-    ``default`` 留空表示默认用顶层 ``llm``——老配置不需要迁移就能继续跑。
-    任何一项校验失败都不会让「未绑定群」失去模型：解析层永远有顶层 ``llm`` 兜底。
+    三层各管一件事：``items`` 只有参数，``role_presets`` 说谁用哪套参数，
+    ``bindings`` 说哪个群用哪套组合。任何一项坏掉都不会让「未绑定群」失去模型：
+    解析层永远有顶层 ``llm`` 兜底。
     """
 
     model_config = ConfigDict(extra="ignore")
 
-    default: str = ""
     items: list[LLMProfile] = Field(default_factory=list)
+    role_presets: list[RolePreset] = Field(default_factory=list)
+    # 进程级生效的组合：未绑定群、后台调用都用它；留空 = 顶层 llm
+    active: str = ""
     bindings: list[GroupBinding] = Field(default_factory=list)
 
-    @field_validator("default", mode="before")
+    @field_validator("active", mode="before")
     @classmethod
-    def _blank_default(cls, value: Any) -> str:
+    def _blank_active(cls, value: Any) -> str:
         return "" if value is None else str(value).strip()
 
+    # ---------------------------------------------------------------- 查询
+
     def find(self, profile_id: str) -> LLMProfile | None:
-        """按 id 找模型配置；空 id 或找不到都返回 ``None``。"""
+        """按 id 找模型预设；空 id 或找不到都返回 ``None``。"""
         target = (profile_id or "").strip()
         if not target:
             return None
         return next((item for item in self.items if item.id == target), None)
 
-    def groups_of(self, profile_id: str) -> list[str]:
-        """把这个模型配置写进兜底链的群号（保持配置顺序）。"""
-        return [binding.group for binding in self.bindings if profile_id in binding.profiles]
+    def find_preset(self, preset_id: str) -> RolePreset | None:
+        """按 id 找角色预设；空 id 或找不到都返回 ``None``。"""
+        target = (preset_id or "").strip()
+        if not target:
+            return None
+        return next((item for item in self.role_presets if item.id == target), None)
 
-    def profiles_for_group(self, group_id: str) -> list[str]:
-        """群的兜底链；没绑定返回空列表（= 全部走默认）。"""
+    def preset_name(self, preset_id: str) -> str:
+        """角色预设显示名；空 id 是「默认模型」，找不到时原样回显。"""
+        if not preset_id:
+            return "默认模型"
+        preset = self.find_preset(preset_id)
+        return (preset.name or preset.id) if preset else preset_id
+
+    def active_preset(self) -> RolePreset | None:
+        """生效中的那套组合；没配或指向不存在的 id 都返回 ``None``。"""
+        return self.find_preset(self.active)
+
+    # ---------------------------------------------------------------- 解析
+
+    def base_roles(self) -> RoleBindings:
+        """进程级角色派发：生效组合说了算，没有组合就是顶层 ``llm``。"""
+        preset = self.active_preset()
+        return preset.roles if preset is not None else RoleBindings()
+
+    def preset_of_group(self, group_id: str) -> RolePreset | None:
+        """群绑的那套组合；没绑定或指向不存在的 id 返回 ``None``。"""
         target = (group_id or "").strip()
         if not target:
-            return []
+            return None
         binding = next((item for item in self.bindings if item.group == target), None)
-        return list(binding.profiles) if binding else []
+        return self.find_preset(binding.preset) if binding is not None else None
 
-    def profile_for_group(self, group_id: str) -> str:
-        """群的首选模型配置 id；没绑定返回空串（= 默认）。"""
-        chain = self.profiles_for_group(group_id)
-        return chain[0] if chain else ""
+    def roles_for_group(self, group_id: str) -> RoleBindings:
+        """群真正生效的角色派发：群绑的组合覆盖全局，空角色沿用全局。"""
+        preset = self.preset_of_group(group_id)
+        if preset is None:
+            return self.base_roles()
+        return preset.roles.merged_over(self.base_roles())
+
+    def chat_chain_for_group(self, group_id: str) -> list[str]:
+        """群的对话候选链：绑的那套组合的 chat，之后由 ``AgentPool`` 补默认模型。"""
+        preset = self.preset_of_group(group_id)
+        base = self.base_roles().get(ROLE_CHAT)
+        model_id = (preset.roles.get(ROLE_CHAT) if preset is not None else "") or base
+        return [model_id] if model_id else []
+
+    def chat_profile(self, group_id: str = "") -> str:
+        """群的对话模型预设 id；空串表示用默认模型。"""
+        chain = self.chat_chain_for_group(group_id)
+        return chain[0] if chain else self.base_roles().get(ROLE_CHAT)
+
+    def groups_of_preset(self, preset_id: str) -> list[str]:
+        """绑了这套组合的群号（保持配置顺序）。"""
+        return [binding.group for binding in self.bindings if binding.preset == preset_id]
+
+    def presets_in_use(self) -> set[str]:
+        """生效组合与群绑定组合引用到的模型预设 id（装配时只为这些建客户端）。"""
+        used = set(self.base_roles().values())
+        for preset in self.role_presets:
+            if preset.id == self.active or self.groups_of_preset(preset.id):
+                used |= preset.roles.values()
+        return used
+
+
+# 旧配置折叠出来的组合 id：固定值，保证每次读取得到同一个名字
+LEGACY_PRESET_ID = "legacy"
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _role_map(value: Any) -> dict[str, str]:
+    roles = value if isinstance(value, dict) else {}
+    return {role: str(roles.get(role) or "").strip() for role in LLM_ROLES}
+
+
+def _chain(value: Any) -> list[str]:
+    """把 ``"x"`` / ``["x", "y"]`` 归一成去空白的 id 列表。"""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _chat_preset(model_id: str, presets: list[dict[str, Any]], names: dict[str, str]) -> str:
+    """给一个模型预设造（或复用）只含 ``chat`` 的组合，供旧绑定迁移使用。"""
+    for preset in presets:
+        roles = preset["roles"]
+        if roles.get(ROLE_CHAT) == model_id and not any(value for role, value in roles.items() if role != ROLE_CHAT):
+            return str(preset["id"])
+    label = names.get(model_id) or model_id
+    base = f"chat-{model_id}"
+    preset_id = base[:32]
+    index = 2
+    while any(item["id"] == preset_id for item in presets):
+        suffix = f"-{index}"
+        preset_id = base[: 32 - len(suffix)] + suffix
+        index += 1
+    presets.append({"id": preset_id, "name": f"对话 {label}", "roles": {**_role_map({}), ROLE_CHAT: model_id}})
+    return preset_id
+
+
+def fold_profiles(block: Any) -> dict[str, Any]:
+    """把旧写法折成 ``items`` / ``role_presets`` / ``active`` / ``bindings[].preset``。
+
+    只在读取时做一次：旧配置（``default`` / ``roles`` / 群绑模型预设链）直接启动就能跑，
+    控制台保存一次即完成迁移。折叠是确定的：同一个模型预设永远映射到同一套组合。
+    旧的多档链只保留第一档——现在每个群只绑一套组合，失败由默认模型接手。
+    """
+    if not isinstance(block, dict):
+        return {}
+
+    items = _dicts(block.get("items"))
+    names = {str(item.get("id") or "").strip(): str(item.get("name") or "").strip() for item in items}
+    presets = [
+        {
+            "id": str(item.get("id") or "").strip(),
+            "name": str(item.get("name") or "").strip(),
+            "roles": _role_map(item.get("roles")),
+        }
+        for item in _dicts(block.get("role_presets"))
+    ]
+    active = str(block.get("active") or "").strip()
+
+    # 旧的角色分配（含 default 指定的对话模型）→ 一套「原有配置」组合
+    legacy_roles = _role_map(block.get("roles"))
+    legacy_chat = str(block.get("default") or "").strip()
+    if legacy_chat and not legacy_roles[ROLE_CHAT]:
+        legacy_roles[ROLE_CHAT] = legacy_chat
+    if not presets and any(legacy_roles.values()):
+        presets.append({"id": LEGACY_PRESET_ID, "name": "原有配置", "roles": legacy_roles})
+        active = active or LEGACY_PRESET_ID
+
+    # 旧的群绑定写的是模型预设链 → 第一档换成只含 chat 的组合
+    bindings: list[dict[str, Any]] = []
+    for item in _dicts(block.get("bindings")):
+        chain = _chain(item.get("presets")) or _chain(item.get("preset"))
+        if chain:
+            preset_id = chain[0]
+        else:
+            legacy = _chain(item.get("profiles")) or _chain(item.get("profile")) or _chain(item.get("preset"))
+            preset_id = _chat_preset(legacy[0], presets, names) if legacy else ""
+        bindings.append({"group": str(item.get("group") or "").strip(), "preset": preset_id})
+
+    return {"items": items, "role_presets": presets, "active": active, "bindings": bindings}
 
 
 class AgentConfig(BaseModel):
@@ -481,13 +687,35 @@ class AgentConfig(BaseModel):
     tool_result_max_chars: int = Field(4000, description="超出按 70% 头 + 30% 尾截断。")
 
 
+# 可按群覆盖边界：只有标记为 ``global_only`` 的段或字段仅限全局配置，
+# 其余在模型里声明的字段自动支持按群覆盖与表单识别。
+GLOBAL_ONLY_SECTIONS: frozenset[str] = frozenset(
+    {"secrets", "llm", "mcp", "logging", "webui", "system", "profiles"}
+)
+KNOWN_JOIN_SIGNALS: tuple[str, ...] = ("why_question",)
+_TTS_PROVIDER_SPECIFIC_FIELDS: frozenset[str] = frozenset({"voice_id", "voice_source", "language", "speed"})
+_TTS_PROVIDER_SUPPORTED: dict[str, frozenset[str]] = {
+    "deepseek": frozenset({"voice_id"}),
+    "modelverse": frozenset({"voice_id", "voice_source", "language", "speed"}),
+    "amiya": frozenset(),
+}
+
+
 class MemoryConfig(BaseModel):
     max_turns: int = Field(10, description="1 轮 = 用户 + 助手。")
     idle_ttl_s: float = Field(1800.0, description="会话空闲这么久后释放。")
-    max_sessions: int = Field(200, description="超出按最久未用淘汰。")
+    max_sessions: int = Field(200, description="超出按最久未用淘汰。", json_schema_extra={"global_only": True})
     max_chars_per_message: int = Field(2000, description="超出取前 60% + 后 40%。")
-    persist: bool = Field(True, description="每会话一个 JSON，只存 user / assistant 文本；关掉 = 纯内存，重启即忘。")
-    dir: str = Field("data/session", description="容器里需挂在 data 卷下，否则重建镜像就丢。")
+    persist: bool = Field(
+        True,
+        description="每会话一个 JSON，只存 user / assistant 文本；关掉 = 纯内存，重启即忘。",
+        json_schema_extra={"global_only": True},
+    )
+    dir: str = Field(
+        "data/session",
+        description="容器里需挂在 data 卷下，否则重建镜像就丢。",
+        json_schema_extra={"global_only": True},
+    )
 
 
 class ConcurrencyConfig(BaseModel):
@@ -503,9 +731,17 @@ class ConcurrencyConfig(BaseModel):
     """
 
     # 按上游配额设：LLM 端点通常有并发限制，MCP 服务端也扛不住几十条长连接。
-    max_concurrent: int = Field(8, description="框架对每条消息 create_task，这里兜住上游配额。")
+    max_concurrent: int = Field(
+        8,
+        description="框架对每条消息 create_task，这里兜住上游配额。",
+        json_schema_extra={"global_only": True},
+    )
     queue_wait_s: float = Field(30.0, description="超时回「我还在忙上一个问题」。")
-    global_wait_s: float = Field(3.0, description="比同会话短得多：站在门外的人，早说比晚说好。")
+    global_wait_s: float = Field(
+        3.0,
+        description="比同会话短得多：站在门外的人，早说比晚说好。",
+        json_schema_extra={"global_only": True},
+    )
 
 
 class ReplyConfig(BaseModel):
@@ -556,7 +792,19 @@ class AmbientConfig(BaseModel):
 
     enabled: bool = Field(True, description="关掉退回「只回 @」的老行为。")
     observe_only: bool = Field(True, description="判定通过也只记一条 would_join 日志。灰度第一档，先跑一周看频率。")
-    window_size: int = Field(30, description="每群保留多少条消息。")
+    observe_follow_style: bool = Field(
+        False,
+        description="开启后新群沿用 style.min_messages 度过观察期，期间暂停主动接话，被点名照常回复。",
+    )
+    observe_min_messages: int = Field(
+        0,
+        ge=0,
+        description=(
+            "按群观察期消息门槛；大于 0 时优先生效，达标后自动恢复主动接话；"
+            "0 = 关闭（除非开启 observe_follow_style）。"
+        ),
+    )
+    window_size: int = Field(30, description="每群保留多少条消息。", json_schema_extra={"global_only": True})
     quiet_gap_s: float = Field(4.0, description="群静默这么久才评估一次。设 0 会退化成逐条判断。")
     min_window_messages: int = Field(2, description="窗口里少于这么多条就不评估。")
     cooldown_s: float = Field(600.0, description="同群两次主动开口的最小间隔。")
@@ -575,7 +823,37 @@ class AmbientConfig(BaseModel):
     cold_window_s: float = Field(180.0, description="主动说完后观察这么久，没人接话就衰减意愿。")
     cold_decay_ratio: float = Field(0.7, description="冷场一次意愿乘多少。")
     willingness_floor: float = Field(0.2, description="别把自己缩到永不开口。")
-    max_groups: int = Field(20, description="超出按最久未活跃淘汰。")
+    question_bonus_scale: float = Field(
+        1.0,
+        ge=0.0,
+        le=1.5,
+        description="主动接话问句加分倍率（0 = 忽略问句加分，1 = 默认，1.5 = 更敏感）。",
+    )
+    join_score_overrides: dict[str, float] = Field(
+        default_factory=dict,
+        description="按信号名手动覆盖主动接话加分（如 {\"why_question\": 0.10}），优先于群观察学习值。",
+    )
+    self_tune_enabled: bool = Field(
+        False,
+        description="允许机器人在本群通过内置工具按群反馈调节发言倾向（0–1 抽象档位）。",
+    )
+    self_tune_max_step: float = Field(
+        0.25,
+        gt=0.0,
+        le=1.0,
+        description="单次自动调节每个维度的最大变化幅度。",
+    )
+    self_tune_cooldown_s: float = Field(
+        1800.0,
+        ge=0.0,
+        description="同群两次自动调节之间的最小冷却秒数。",
+    )
+    self_tune_min_reporters: int = Field(
+        2,
+        ge=1,
+        description="非管理员反馈触发自动调节所需的最少不同群成员人数；群主/管理员直接生效。",
+    )
+    max_groups: int = Field(20, description="超出按最久未活跃淘汰。", json_schema_extra={"global_only": True})
     reply_max_chars: int = Field(120, description="接话不是播报，一两句就够。")
     image_window: int = Field(12, description="最近多少条消息里找可附的图。")
     max_images: int = Field(3, description="主动接话附带的图片张数。")
@@ -604,8 +882,13 @@ class AmbientConfig(BaseModel):
     persist: bool = Field(
         True,
         description="每群一个 JSON，存的是原始群消息（隐私面最大）；只恢复 context_window_s 以内的。",
+        json_schema_extra={"global_only": True},
     )
-    dir: str = Field("data/ambient", description="容器里需挂在 data 卷下，否则重建镜像就丢。")
+    dir: str = Field(
+        "data/ambient",
+        description="容器里需挂在 data 卷下，否则重建镜像就丢。",
+        json_schema_extra={"global_only": True},
+    )
 
     @field_validator("quiet_hours")
     @classmethod
@@ -680,7 +963,11 @@ class StyleConfig(BaseModel):
     """
 
     enabled: bool = Field(True, description="整段关掉 = 不采样、不调用，成本归零。")
-    dir: str = Field("data/style", description="每群一个 JSON，只存归纳结果，不存原始消息。")
+    dir: str = Field(
+        "data/style",
+        description="每群一个 JSON，只存归纳结果，不存原始消息。",
+        json_schema_extra={"global_only": True},
+    )
     min_messages: int = Field(200, ge=1, description="低于它完全不注入：先看，别急着学。")
     full_after_messages: int = Field(800, ge=1, description="到这个量级才允许写入称呼与口癖。")
     # 同时受 min_interval_s 约束。
@@ -698,7 +985,22 @@ class StyleConfig(BaseModel):
     block_max_chars: int = Field(520, ge=200, le=2000, description="连标题与边界都放不下时宁可不注入。")
     # 失败就保留旧档案，不在这里重试。
     timeout_s: float = Field(40.0, gt=0.0, description="失败保留旧档案，不会把学到的洗白。")
-    max_groups: int = Field(50, ge=1, description="超出按最久未更新淘汰。")
+    max_groups: int = Field(50, ge=1, description="超出按最久未更新淘汰。", json_schema_extra={"global_only": True})
+    join_score_enabled: bool = Field(
+        True,
+        description="在群风格定期归纳中同时学习每群的主动接话信号分值（如「为什么」）。",
+    )
+    join_score_min_samples: int = Field(
+        12,
+        ge=3,
+        description="某接话信号累计样本少于此值时沿用默认分。",
+    )
+    join_score_max_samples_per_distill: int = Field(
+        12,
+        ge=1,
+        le=30,
+        description="单次归纳最多附带多少条接话信号样本供语境分类。",
+    )
     blocked_words: list[str] = Field(
         default_factory=lambda: list(DEFAULT_STYLE_BLOCKED_WORDS),
         description="命中即整条丢弃。删空 = 用内置表；要补充请写全表（不再合并内置值）。",
@@ -716,7 +1018,11 @@ class GroupKBConfig(BaseModel):
     """
 
     enabled: bool = Field(True, description="整段关掉 = 不采样、不调用、不注入。")
-    dir: str = Field("data/groupkb", description="每群一个 JSON，只存归纳结果。")
+    dir: str = Field(
+        "data/groupkb",
+        description="每群一个 JSON，只存归纳结果。",
+        json_schema_extra={"global_only": True},
+    )
     min_messages: int = Field(8, ge=3, description="少于这个数只能看出寒暄，不值得记。")
     # 同时受 min_interval_s 与群静默约束。
     distill_every: int = Field(60, ge=3, description="攒够这么多条触发一次。")
@@ -730,7 +1036,7 @@ class GroupKBConfig(BaseModel):
     timeout_s: float = Field(40.0, gt=0.0, description="失败保留样本与旧记忆。")
     max_notes: int = Field(200, ge=1, description="超出按时间淘汰最旧的。")
     max_age_days: float = Field(90.0, ge=1.0, description="超过的在写盘时清掉。")
-    max_groups: int = Field(50, ge=1, description="内存与磁盘同时收敛。")
+    max_groups: int = Field(50, ge=1, description="内存与磁盘同时收敛。", json_schema_extra={"global_only": True})
 
     # —— 注入 ——
     # 0 = 不带。
@@ -752,30 +1058,39 @@ class GroupKBConfig(BaseModel):
 class StickerConfig(BaseModel):
     """表情包库的收集、学习与发送开关和配额。"""
 
-    enabled: bool = Field(True, description="更改后需重启。")
-    dir: str = Field("data/stickers", min_length=1, description="更改后需重启。")
-    max_items: int = Field(2000, ge=1)
+    enabled: bool = Field(True, description="更改后需重启。", json_schema_extra={"global_only": True})
+    dir: str = Field(
+        "data/stickers",
+        min_length=1,
+        description="更改后需重启。",
+        json_schema_extra={"global_only": True},
+    )
+    max_items: int = Field(2000, ge=1, json_schema_extra={"global_only": True})
 
     collect_enabled: bool = True
     collect_faces: bool = True
-    collect_concurrency: int = Field(1, ge=1)
+    collect_concurrency: int = Field(1, ge=1, json_schema_extra={"global_only": True})
     collect_max_per_group_hour: int = Field(8, ge=0)
-    collect_max_per_day: int = Field(100, ge=0)
+    collect_max_per_day: int = Field(100, ge=0, json_schema_extra={"global_only": True})
     collect_affinity: bool = True
     collect_affinity_max: int = Field(60, ge=0)
-    collect_exclude_groups: list[str] = Field(default_factory=list)
-    collect_dup_phash: int = Field(16, ge=0, le=256)
-    collect_dup_dhash: int = Field(12, ge=0, le=256)
-    collect_dup_color: float = Field(8.0, ge=0.0, le=255.0)
-    collect_dup_aspect: float = Field(0.05, ge=0.0, le=1.0)
+    collect_exclude_groups: list[str] = Field(default_factory=list, json_schema_extra={"global_only": True})
+    collect_dup_phash: int = Field(16, ge=0, le=256, json_schema_extra={"global_only": True})
+    collect_dup_dhash: int = Field(12, ge=0, le=256, json_schema_extra={"global_only": True})
+    collect_dup_color: float = Field(8.0, ge=0.0, le=255.0, json_schema_extra={"global_only": True})
+    collect_dup_aspect: float = Field(0.05, ge=0.0, le=1.0, json_schema_extra={"global_only": True})
 
-    learn_enabled: bool = True
-    learn_profile: str = Field("", description="学习用哪套模型配置。")
-    learn_timeout_s: float = Field(40.0, gt=0.0)
-    learn_queue_limit: int = Field(200, ge=1)
-    learn_max_per_hour: int = Field(30, ge=0)
-    learn_max_per_day: int = Field(100, ge=0)
-    learn_max_consecutive_failures: int = Field(5, ge=1)
+    learn_enabled: bool = Field(True, json_schema_extra={"global_only": True})
+    learn_profile: str = Field(
+        "",
+        description="打标用哪套模型预设；全局唯一，不跟群或组合走。",
+        json_schema_extra={"global_only": True},
+    )
+    learn_timeout_s: float = Field(40.0, gt=0.0, json_schema_extra={"global_only": True})
+    learn_queue_limit: int = Field(200, ge=1, json_schema_extra={"global_only": True})
+    learn_max_per_hour: int = Field(30, ge=0, json_schema_extra={"global_only": True})
+    learn_max_per_day: int = Field(100, ge=0, json_schema_extra={"global_only": True})
+    learn_max_consecutive_failures: int = Field(5, ge=1, json_schema_extra={"global_only": True})
 
     send_enabled: bool = True
     send_inject_top_k: int = Field(12, ge=0)
@@ -787,7 +1102,7 @@ class StickerConfig(BaseModel):
     send_allow_sticker_only: bool = True
     send_allow_in_ambient: bool = True
     send_still: bool = False
-    blocked_words: list[str] = Field(default_factory=list)
+    blocked_words: list[str] = Field(default_factory=list, json_schema_extra={"global_only": True})
 
     @field_validator("learn_profile", mode="before")
     @classmethod
@@ -810,16 +1125,45 @@ class WebSearchConfig(BaseModel):
     """
 
     enabled: bool = Field(False, description="打开前确认搜索 key 是 DeepSeek 官方的。")
-    api_key: str | None = Field(None, description="搜索专用 DeepSeek key，开启联网时必填。与模型 key 无关，不共用。")
-    base_url: str = Field("https://api.deepseek.com", description="只换域名用（自建代理）；路径固定 /v1/tools。")
+    api_key: str | None = Field(
+        None,
+        description="搜索专用 DeepSeek key，开启联网时必填。与模型 key 无关，不共用。",
+        json_schema_extra={"global_only": True},
+    )
+    base_url: str = Field(
+        "https://api.deepseek.com",
+        description="只换域名用（自建代理）；路径固定 /v1/tools。",
+        json_schema_extra={"global_only": True},
+    )
     # 单次搜索返回几条（1–50，接口上限）
     count: int = Field(5, ge=1, le=50)
     need_content: bool = Field(False, description="更贵更慢，摘要明显不够时才开。")
-    timeout_s: float = Field(20.0, gt=0.0, description="含重试，应小于整轮超时。")
-    max_retries: int = Field(2, ge=0, le=5, description="只重试 408 / 429 / 5xx / 超时。")
-    retry_base_s: float = Field(0.6, ge=0.0, description="指数退避基数，带 0.5–1.5 抖动。")
+    timeout_s: float = Field(
+        20.0,
+        gt=0.0,
+        description="含重试，应小于整轮超时。",
+        json_schema_extra={"global_only": True},
+    )
+    max_retries: int = Field(
+        2,
+        ge=0,
+        le=5,
+        description="只重试 408 / 429 / 5xx / 超时。",
+        json_schema_extra={"global_only": True},
+    )
+    retry_base_s: float = Field(
+        0.6,
+        ge=0.0,
+        description="指数退避基数，带 0.5–1.5 抖动。",
+        json_schema_extra={"global_only": True},
+    )
     # 按成功请求 5 元 / 1000 次计费，60 次/小时约 0.3 元/小时。
-    quota_per_hour: int = Field(60, ge=0, description="search + fetch 合计，按发起计。0 = 不限，成本会失控。")
+    quota_per_hour: int = Field(
+        60,
+        ge=0,
+        description="search + fetch 合计，按发起计。0 = 不限，成本会失控。",
+        json_schema_extra={"global_only": True},
+    )
     max_result_chars: int = Field(6000, ge=500, description="超出按条截断，并告诉模型还剩几条。")
     max_fetch_chars: int = Field(8000, ge=500, description="单次 fetch 的正文长度。")
     allow_fetch: bool = Field(True, description="关掉只留搜索——正文是提示注入风险最高的一路。")
@@ -831,9 +1175,23 @@ class WebSearchConfig(BaseModel):
     )
     max_fetches_per_turn: int = Field(2, ge=1, le=10, description="同上。")
     # 窗口别调太大：搜索的价值在于「新」。
-    cache_ttl_s: float = Field(600.0, ge=0.0, description="窗口内同一 query 直接复用，不联网不计费。0 = 关。")
-    cache_max_entries: int = Field(32, ge=0, description="LRU，一条结果约 1–2KB。")
-    use_env_proxy: bool = Field(False, description="默认直连；内网地址被代理劫持会 502。")
+    cache_ttl_s: float = Field(
+        600.0,
+        ge=0.0,
+        description="窗口内同一 query 直接复用，不联网不计费。0 = 关。",
+        json_schema_extra={"global_only": True},
+    )
+    cache_max_entries: int = Field(
+        32,
+        ge=0,
+        description="LRU，一条结果约 1–2KB。",
+        json_schema_extra={"global_only": True},
+    )
+    use_env_proxy: bool = Field(
+        False,
+        description="默认直连；内网地址被代理劫持会 502。",
+        json_schema_extra={"global_only": True},
+    )
 
     @field_validator("api_key", mode="after")
     @classmethod
@@ -843,11 +1201,23 @@ class WebSearchConfig(BaseModel):
 
 
 class MediaConfig(BaseModel):
-    host: str = Field("127.0.0.1", description="非 0.0.0.0 可避免启动期的公网 IP 探测。")
-    port: int = Field(8086, description="框架媒体服务端口。")
+    host: str = Field(
+        "127.0.0.1",
+        description="非 0.0.0.0 可避免启动期的公网 IP 探测。",
+        json_schema_extra={"global_only": True},
+    )
+    port: int = Field(8086, description="框架媒体服务端口。", json_schema_extra={"global_only": True})
     # 由框架下载后再上传（amiyabot>=2.1.5）。
-    download_images: bool = Field(True, description="关掉会退回平台侧下载，内网图只会得到 850026。")
-    download_timeout: float = Field(30.0, description="卡片图按需渲染，冷缓存可能超过 10 秒。")
+    download_images: bool = Field(
+        True,
+        description="关掉会退回平台侧下载，内网图只会得到 850026。",
+        json_schema_extra={"global_only": True},
+    )
+    download_timeout: float = Field(
+        30.0,
+        description="卡片图按需渲染，冷缓存可能超过 10 秒。",
+        json_schema_extra={"global_only": True},
+    )
     prefetch_images: bool = Field(True, description="工具结果出图链接时先拉一次，与最后一次生成重叠。")
 
 
@@ -862,9 +1232,14 @@ class ImageConfig(BaseModel):
     max_bytes: int = Field(  # 单张上限 5MB，超过跳过
         5_000_000,
         description="超过直接跳过，不截断（截断的图模型会读错）。",
+        json_schema_extra={"global_only": True},
     )
-    timeout_s: float = Field(10.0, description="单张图片的下载预算。")
-    use_env_proxy: bool = Field(False, description="默认直连，与 MCP 一致。")  # 与 MCP 一致：默认不走环境代理
+    timeout_s: float = Field(10.0, description="单张图片的下载预算。", json_schema_extra={"global_only": True})
+    use_env_proxy: bool = Field(
+        False,
+        description="默认直连，与 MCP 一致。",
+        json_schema_extra={"global_only": True},
+    )  # 与 MCP 一致：默认不走环境代理
     fallback_reply: bool = Field(  # 取图失败/关闭时是否回一句「看不了图」
         True,
         description="取图失败或功能关闭时回一句可读的话。",
@@ -928,11 +1303,13 @@ class TTSConfig(BaseModel):
     enabled: bool = False
     # deepseek：云端 /v1/tools/tts；amiya：自建 GPT-SoVITS 服务（POST /tts）；
     # modelverse：IndexTTS-2.5 异步任务（submit → status → 下载）
-    provider: Literal["deepseek", "amiya", "modelverse"] = "deepseek"
+    provider: Literal["deepseek", "amiya", "modelverse"] = Field(
+        "deepseek", json_schema_extra={"global_only": True}
+    )
     # 云端必填（loader 会拦）；自建服务不鉴权，留空即可
-    api_key: str | None = None
+    api_key: str | None = Field(None, json_schema_extra={"global_only": True})
     # 云端 provider 留空取默认端点（见 ``effective_base_url``）；amiya 必填
-    base_url: str = ""
+    base_url: str = Field("", json_schema_extra={"global_only": True})
     # deepseek: stella / tide；modelverse: 预设或自建音色 ID（amiya 不用这两个字段）
     voice_id: str = "stella"
     # modelverse 的音色来源：preset 平台预设，custom 用参考音登记的自建音色
@@ -941,16 +1318,20 @@ class TTSConfig(BaseModel):
     language: str = "ZH"
     speed: float = Field(1.0, ge=0.5, le=2.0)
     # provider=amiya 的参考音（相对服务端工作目录）与它的逐字文本
-    ref_audio_path: str = ""
-    prompt_text: str = ""
+    ref_audio_path: str = Field("", json_schema_extra={"global_only": True})
+    prompt_text: str = Field("", json_schema_extra={"global_only": True})
     billing_per_10k_chars: float | None = Field(
-        None, ge=0, allow_inf_nan=False, description="元/万计费字符，留空回落到内置价格表。",
+        None,
+        ge=0,
+        allow_inf_nan=False,
+        description="元/万计费字符，留空回落到内置价格表。",
+        json_schema_extra={"global_only": True},
     )
     # 单次合成的字符上限（DeepSeek 侧上限是 1 万计费字符，汉字算 2 个）
     max_chars: int = Field(500, ge=0)
     # 主动接话改用语音（替代文字）的概率；0 = 关闭
     proactive_voice_prob: float = Field(0.3, ge=0.0, le=1.0)
-    timeout_s: float = Field(30.0, gt=0)
+    timeout_s: float = Field(30.0, gt=0, json_schema_extra={"global_only": True})
 
     @property
     def effective_base_url(self) -> str:
@@ -1009,12 +1390,12 @@ class Settings:
         return self.profiles.find(profile_id)
 
     def resolve_llm(self, profile_id: str = "") -> LLMConfig:
-        """把模型配置解析成**可直接建客户端**的模型参数。
+        """把模型预设解析成**可直接建客户端**的模型参数。
 
-        ``profile_id`` 留空表示默认配置（``profiles.default``，它也可能是空 =
-        顶层 ``llm``）。模型配置没填 ``api_key`` 时复用顶层 key；其余字段各自独立。
+        ``profile_id`` 留空表示顶层 ``llm``——它是所有路由的最后一道网，
+        不跟着「生效组合」变。模型预设没填 ``api_key`` 时复用顶层 key。
         """
-        item = self.profile_of(profile_id or self.profiles.default)
+        item = self.profile_of(profile_id)
         if item is None:
             return self.behavior.llm
         if (item.llm.api_key or "").strip():
@@ -1022,18 +1403,40 @@ class Settings:
         return item.llm.model_copy(update={"api_key": self.behavior.llm.api_key})
 
     def default_llm(self) -> LLMConfig:
-        """未绑定群（以及学习类后台任务）使用的模型。"""
-        return self.resolve_llm(self.profiles.default)
+        """默认模型（``llm`` 段）：所有路由的最后一道网，只能在这一处配置。"""
+        return self.behavior.llm
 
     def llm_for_group(self, group_id: str) -> tuple[str, LLMConfig]:
-        """返回 ``(模型配置 id, 模型参数)``；未绑定返回 ``("", 默认)``。"""
-        profile_id = self.profiles.profile_for_group(group_id)
+        """返回 ``(模型预设 id, 模型参数)``；未绑定返回生效组合的 chat。"""
+        profile_id = self.profiles.chat_profile(group_id)
         return profile_id, self.resolve_llm(profile_id)
 
+    def profile_for_role(self, role: str) -> str:
+        """角色对应的模型预设 id；未绑定返回空串。
+
+        角色值来自**默认组合**（``profiles.active``）；组合没写这个角色就直接用
+        默认模型——后台任务不该因为换了一套对话组合就被顺带换走。
+        表情包打标不是角色：它固定在 ``stickers.learn_profile``。
+        """
+        return self.profiles.base_roles().get(role)
+
+    def llm_for_role(self, role: str) -> LLMConfig:
+        """角色对应模型参数；未绑定或指向不存在的 id 都退回默认模型。"""
+        profile_id = self.profile_for_role(role)
+        return self.resolve_llm(profile_id) if profile_id else self.behavior.llm
+
+    def active_preset_name(self) -> str:
+        """默认组合的显示名；没配时说明用的是默认模型。"""
+        return self.profiles.preset_name(self.profiles.active)
+
+    def presets_in_use(self) -> set[str]:
+        """被角色或群绑定引用到的预设 id（装配时只为这些建客户端）。"""
+        return self.profiles.presets_in_use()
+
     def profile_name(self, profile_id: str) -> str:
-        """模型配置显示名；空 id 是「顶层模型」，找不到 id 时原样回显。"""
+        """模型预设显示名；空 id 是「默认模型」，找不到 id 时原样回显。"""
         if not profile_id:
-            return "顶层模型"
+            return "默认模型"
         item = self.profile_of(profile_id)
         if item is None:
             return profile_id
@@ -1046,3 +1449,55 @@ class Settings:
     def server_timeouts(self) -> dict[str, float]:
         """返回 ``{server_name: 单次工具调用超时（秒）}``。"""
         return {server.name: server.timeout_ms / 1000.0 for server in self.behavior.mcp.servers}
+
+
+def section_model(section: str) -> type[BaseModel] | None:
+    """按段名取对应的 pydantic 配置模型（未知段返回 ``None``）。"""
+    info = BehaviorConfig.model_fields.get(section)
+    annotation = info.annotation if info is not None else None
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    return None
+
+
+def is_global_only_field(model: type[BaseModel], key: str) -> bool:
+    """该字段是否被定义为仅全局配置（不允许按群覆盖）。"""
+    info = model.model_fields.get(key)
+    if info is None:
+        return True
+    extra = info.json_schema_extra
+    return isinstance(extra, dict) and bool(extra.get("global_only"))
+
+
+def overridable_sections() -> tuple[str, ...]:
+    """从 ``BehaviorConfig`` 自动枚举可按群覆盖的配置段。"""
+    return tuple(
+        name
+        for name in BehaviorConfig.model_fields
+        if name not in GLOBAL_ONLY_SECTIONS and section_model(name) is not None
+    )
+
+
+def tts_provider_overridable_fields(provider: str) -> frozenset[str]:
+    """给定 TTS 服务商时，该服务商允许按群覆盖的字段名集合。"""
+    supported = _TTS_PROVIDER_SUPPORTED.get(provider, frozenset())
+    model = TTSConfig
+    return frozenset(
+        key
+        for key in model.model_fields
+        if not is_global_only_field(model, key)
+        and (key not in _TTS_PROVIDER_SPECIFIC_FIELDS or key in supported)
+    )
+
+
+def overridable_fields(section: str, *, tts_provider: str | None = None) -> tuple[str, ...]:
+    """从配置模型自动枚举某段可按群覆盖的字段（与校验、控制台共用边界）。"""
+    if section in GLOBAL_ONLY_SECTIONS:
+        return ()
+    model = section_model(section)
+    if model is None:
+        return ()
+    if section == "tts" and tts_provider is not None:
+        allowed = tts_provider_overridable_fields(tts_provider)
+        return tuple(key for key in model.model_fields if key in allowed)
+    return tuple(key for key in model.model_fields if not is_global_only_field(model, key))

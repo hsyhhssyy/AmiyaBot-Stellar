@@ -15,7 +15,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 from stellar.config import AmbientConfig
@@ -25,7 +26,8 @@ from stellar.conversation.ambient import (
     format_transcript,
 )
 from stellar.core.billing import billing_scope
-from stellar.core.contracts import ChatMessage, LLMClient
+from stellar.core.contracts import ChatMessage, LLMClient, TraceSink
+from stellar.core.journal import ANSWER_LIMIT, TEXT_LIMIT, clip, emit
 from stellar.core.logging import get_logger
 
 # 判官看到的语境比接话模型少一点：它只需要判断「在跟谁说话」，
@@ -48,8 +50,14 @@ class Judge(Protocol):
         group_id: str,
         messages: Sequence[AmbientEntry],
         decision: ParticipationDecision,
+        *,
+        trace: TraceSink | None = None,
     ) -> bool | None:
-        """返回判定结果；实现方自己负责超时，不允许把异常抛给调用方。"""
+        """返回判定结果；实现方自己负责超时，不允许把异常抛给调用方。
+
+        ``trace`` 是链路打点出口（控制台的回复记录）：判官是接话链上唯一一次
+        额外的模型调用，它的提示词与返回必须留下——否则「为什么这句没接」查不清。
+        """
         ...
 
 
@@ -121,19 +129,51 @@ class LLMJudge:
         cfg: AmbientConfig,
         *,
         names: Sequence[str],
+        cfg_of: Callable[[str], AmbientConfig] | None = None,
     ) -> None:
         self._llm = llm
         self._cfg = cfg
         self._names = list(names)
+        # 分群覆盖：称呼与超时按群取，判官提示词里写错名字会直接判错人
+        self._cfg_of = cfg_of
+
+    def _cfg_for(self, group_id: str) -> AmbientConfig:
+        if self._cfg_of is None:
+            return self._cfg
+        try:
+            return self._cfg_of(group_id)
+        except Exception:  # 覆盖读失败按全局值判，判官不能因此不工作
+            return self._cfg
 
     async def confirm(
         self,
         group_id: str,
         messages: Sequence[AmbientEntry],
         decision: ParticipationDecision,
+        *,
+        trace: TraceSink | None = None,
     ) -> bool | None:
         log = get_logger(f"ambient:{group_id}", stage="judge")
-        prompt = build_judge_prompt(messages, decision, names=self._names)
+        cfg = self._cfg_for(group_id)
+        names = list(cfg.names) or self._names
+        prompt = build_judge_prompt(messages, decision, names=names)
+        timeout_s = max(0.5, float(cfg.judge_timeout_s))
+        emit(
+            trace,
+            "judge",
+            "request",
+            summary=f"判官请求 · 提示词 {len(prompt)} 字 · 窗口 {len(messages)} 条 · 超时 {timeout_s:g}s",
+            data={
+                "prompt": clip(prompt, TEXT_LIMIT),
+                "names": names,
+                "messages": len(messages),
+                "timeout_s": timeout_s,
+                "focus": clip(decision.focus_text, TEXT_LIMIT),
+                "score": round(float(decision.score), 3),
+                "effective": round(float(decision.confidence), 3),
+            },
+        )
+        started = time.monotonic()
         try:
             with billing_scope("group", group_id, "judge"):
                 response = await self._llm.complete(
@@ -141,15 +181,52 @@ class LLMJudge:
                     [],
                     # 不传 effort：判官只需要一个词，思考档位留给服务端默认，
                     # 避免在不支持该字段的兼容实现上多一个 400。
-                    timeout_s=max(0.5, float(self._cfg.judge_timeout_s)),
+                    timeout_s=timeout_s,
                 )
         except Exception as exc:  # 判官失败必须降级放行
             log.warning(f"judge call failed err={type(exc).__name__}: {exc}")
+            emit(
+                trace,
+                "judge",
+                "error",
+                summary=f"判官失败 {type(exc).__name__}，按放行处理",
+                level="warn",
+                data={
+                    "error": type(exc).__name__,
+                    "message": clip(str(exc), 1000),
+                    "ms": int((time.monotonic() - started) * 1000),
+                    "fallback": "pass",
+                },
+            )
             return None
 
-        verdict = parse_verdict(response.text or "")
+        ms = int((time.monotonic() - started) * 1000)
+        raw = response.text or ""
+        verdict = parse_verdict(raw)
+        label = "接" if verdict is True else "不接" if verdict is False else "无法判断（放行）"
+        http = dict(getattr(response, "wire", None) or {})
+        status = (http.get("response") or {}).get("status")
+        emit(
+            trace,
+            "judge",
+            "response",
+            summary=f"判官判定：{label} · HTTP {status or '-'} · {ms}ms · 原文 {len(raw)} 字",
+            level="warn" if verdict is None else "info",
+            data={
+                "verdict": verdict,
+                "label": label,
+                "text": clip(raw, ANSWER_LIMIT),
+                "ms": ms,
+                "model": response.model,
+                "endpoint": response.endpoint,
+                "attempts": response.attempts,
+                "usage": response.usage or {},
+                "request": dict(response.request),
+                "http": http,
+            },
+        )
         if verdict is None:
-            log.warning(f"judge verdict unparsed text={(response.text or '')[:20]!r}")
+            log.warning(f"judge verdict unparsed text={raw[:20]!r}")
         return verdict
 
 

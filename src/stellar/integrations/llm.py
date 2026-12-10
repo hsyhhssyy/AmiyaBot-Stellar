@@ -23,6 +23,7 @@ import openai
 from openai import AsyncOpenAI
 
 from stellar.config import LLMConfig, provider_profile
+from stellar.core import wire
 from stellar.core.billing import BillingMeter, BillingStore
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMResponse, ToolCall, ToolSpec
 from stellar.core.errors import LLMError, LLMTimeout
@@ -403,12 +404,16 @@ class OpenAICompatibleClient:
         self._billing = BillingMeter(
             billing, self._cfg.provider, api_key, self._base_url or "https://api.openai.com", self._cfg.model_dump(),
         )
-        # 配了显式代理就自建 http_client 并关掉 trust_env：不让进程里的
-        # HTTP_PROXY/HTTPS_PROXY 再插一脚（两者叠加时排障很难分清是谁在生效）。
-        http_client = (
-            httpx2.AsyncClient(proxy=proxy, timeout=self._cfg.timeout_s, trust_env=False)
-            if proxy
-            else None
+        # 自建 HTTP 客户端并挂报文钩子：SDK 自己建的那份拿不到原始请求/响应，
+        # 而排障时「发给谁、返回了什么」比解析后的字段有用。
+        http_client = httpx2.AsyncClient(
+            proxy=proxy or None,
+            timeout=self._cfg.timeout_s,
+            # 配了显式代理就关掉 trust_env，不让进程里的 HTTP_PROXY/HTTPS_PROXY 再插一脚
+            trust_env=not bool(proxy),
+            # 与 SDK 自建客户端的默认值保持一致：有些网关会先 302 到真实端点
+            follow_redirects=True,
+            event_hooks={"request": [wire.on_request], "response": [wire.on_response]},
         )
         self._client = AsyncOpenAI(
             api_key=api_key,
@@ -429,6 +434,13 @@ class OpenAICompatibleClient:
         """端点主机名（日志只打 host：完整 URL 可能带查询串里的凭据）。"""
         raw = self._base_url or str(getattr(self._client, "base_url", ""))
         return urlsplit(raw).netloc or "default"
+
+    @property
+    def request_target(self) -> str:
+        """本轮补全会打到的地址（不含查询串）：记录里要能看到「发给谁」。"""
+        raw = self._base_url or str(getattr(self._client, "base_url", ""))
+        base = raw.rstrip("/")
+        return f"{base}/chat/completions" if base else ""
 
     async def complete(
         self,
@@ -479,77 +491,119 @@ class OpenAICompatibleClient:
         deadline = time.monotonic() + budget
         attempts = 1 + max(0, int(self._cfg.max_retries))
         last_error: Exception = LLMTimeout(f"LLM 调用超时（timeout_s={timeout_s}）")
+        wire_data, wire_token = wire.start(self.request_target)
+        try:
+            for attempt in range(1, attempts + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= _MIN_CALL_S:
+                    break
 
-        for attempt in range(1, attempts + 1):
-            remaining = deadline - time.monotonic()
-            if remaining <= _MIN_CALL_S:
-                break
+                wire.begin_attempt()
+                attempt_started = time.monotonic()
+                try:
+                    with self._billing.attempt(model, attempt, vision=has_image) as charge:
+                        try:
+                            response = await asyncio.wait_for(
+                                self._client.chat.completions.create(**request), timeout=remaining
+                            )
+                        except openai.APIStatusError as exc:
+                            if 400 <= exc.status_code < 500 and exc.status_code != 408:
+                                charge.finish(status="rejected")
+                            raise
+                        charge.finish(usage=_parse_usage(getattr(response, "usage", None)))
+                    parsed = parse_chat_response(response)
+                    parsed.model = model
+                    parsed.endpoint = self.base_url_label
+                    parsed.attempts = attempt
+                    parsed.request = meta
+                    wire.close_attempt(
+                        attempt, ms=int((time.monotonic() - attempt_started) * 1000)
+                    )
+                    parsed.wire = wire_data
+                    return parsed
+                except (TimeoutError, openai.APITimeoutError):
+                    last_error = LLMTimeout(f"LLM 调用超时（timeout_s={timeout_s}）")
+                    reason: str = "timeout"
+                    hint: float | None = None
+                except openai.RateLimitError as exc:
+                    last_error = LLMError(f"LLM 接口限流：{exc}")
+                    reason, hint = "rate_limit", _retry_after_seconds(exc)
+                except openai.InternalServerError as exc:
+                    last_error = LLMError(f"LLM 服务端错误：{exc}")
+                    reason, hint = "server_error", None
+                except openai.APIConnectionError as exc:
+                    last_error = LLMError(f"LLM 连接失败：{type(exc).__name__}: {exc}")
+                    reason, hint = "connection", None
+                except LLMError as exc:
+                    # 响应解析失败（如缺 choices）：重试同一个响应没有意义
+                    wire.close_attempt(
+                        attempt,
+                        ms=int((time.monotonic() - attempt_started) * 1000),
+                        error=type(exc).__name__,
+                    )
+                    wire.attach(exc, wire_data)
+                    raise
+                except openai.APIStatusError as exc:
+                    # 4xx：参数错、鉴权失败、模型不存在。重试不会改变结果。
+                    failure = LLMError(f"LLM 接口错误：{type(exc).__name__}: {exc}")
+                    wire.close_attempt(
+                        attempt,
+                        ms=int((time.monotonic() - attempt_started) * 1000),
+                        error=type(exc).__name__,
+                    )
+                    wire.attach(failure, wire_data)
+                    raise failure from exc
+                except openai.APIError as exc:
+                    failure = LLMError(f"LLM 接口错误：{type(exc).__name__}: {exc}")
+                    wire.close_attempt(
+                        attempt,
+                        ms=int((time.monotonic() - attempt_started) * 1000),
+                        error=type(exc).__name__,
+                    )
+                    wire.attach(failure, wire_data)
+                    raise failure from exc
+                except Exception as exc:  # 兜底为统一异常类型，上层据此回话
+                    failure = LLMError(f"LLM 调用失败：{type(exc).__name__}: {exc}")
+                    wire.close_attempt(
+                        attempt,
+                        ms=int((time.monotonic() - attempt_started) * 1000),
+                        error=type(exc).__name__,
+                    )
+                    wire.attach(failure, wire_data)
+                    raise failure from exc
 
-            try:
-                with self._billing.attempt(model, attempt, vision=has_image) as charge:
-                    try:
-                        response = await asyncio.wait_for(
-                            self._client.chat.completions.create(**request), timeout=remaining
-                        )
-                    except openai.APIStatusError as exc:
-                        if 400 <= exc.status_code < 500 and exc.status_code != 408:
-                            charge.finish(status="rejected")
-                        raise
-                    charge.finish(usage=_parse_usage(getattr(response, "usage", None)))
-                parsed = parse_chat_response(response)
-                parsed.model = model
-                parsed.endpoint = self.base_url_label
-                parsed.attempts = attempt
-                parsed.request = meta
-                return parsed
-            except (TimeoutError, openai.APITimeoutError):
-                last_error = LLMTimeout(f"LLM 调用超时（timeout_s={timeout_s}）")
-                reason: str = "timeout"
-                hint: float | None = None
-            except openai.RateLimitError as exc:
-                last_error = LLMError(f"LLM 接口限流：{exc}")
-                reason, hint = "rate_limit", _retry_after_seconds(exc)
-            except openai.InternalServerError as exc:
-                last_error = LLMError(f"LLM 服务端错误：{exc}")
-                reason, hint = "server_error", None
-            except openai.APIConnectionError as exc:
-                last_error = LLMError(f"LLM 连接失败：{type(exc).__name__}: {exc}")
-                reason, hint = "connection", None
-            except LLMError:
-                # 响应解析失败（如缺 choices）：重试同一个响应没有意义
-                raise
-            except openai.APIStatusError as exc:
-                # 4xx：参数错、鉴权失败、模型不存在。重试不会改变结果。
-                raise LLMError(f"LLM 接口错误：{type(exc).__name__}: {exc}") from exc
-            except openai.APIError as exc:
-                raise LLMError(f"LLM 接口错误：{type(exc).__name__}: {exc}") from exc
-            except Exception as exc:  # 兜底为统一异常类型，上层据此回话
-                raise LLMError(f"LLM 调用失败：{type(exc).__name__}: {exc}") from exc
-
-            if attempt >= attempts:
-                _log.error(f"llm failed attempts={attempt}/{attempts} reason={reason}")
-                break
-
-            backoff = backoff_seconds(
-                attempt,
-                self._cfg.retry_base_s,
-                deadline - time.monotonic(),
-                hint=hint,
-            )
-            if backoff <= 0:
-                _log.warning(
-                    f"llm retry skipped reason={reason} attempt={attempt}/{attempts} "
-                    f"budget_left={deadline - time.monotonic():.2f}s"
+                wire.close_attempt(
+                    attempt,
+                    ms=int((time.monotonic() - attempt_started) * 1000),
+                    error=reason,
                 )
-                break
+                if attempt >= attempts:
+                    _log.error(f"llm failed attempts={attempt}/{attempts} reason={reason}")
+                    break
 
-            _log.warning(
-                f"llm retry attempt={attempt}/{attempts} reason={reason} "
-                f"backoff={backoff:.2f}s budget_left={deadline - time.monotonic():.2f}s"
-            )
-            await asyncio.sleep(backoff)
+                backoff = backoff_seconds(
+                    attempt,
+                    self._cfg.retry_base_s,
+                    deadline - time.monotonic(),
+                    hint=hint,
+                )
+                if backoff <= 0:
+                    _log.warning(
+                        f"llm retry skipped reason={reason} attempt={attempt}/{attempts} "
+                        f"budget_left={deadline - time.monotonic():.2f}s"
+                    )
+                    break
 
-        raise last_error
+                _log.warning(
+                    f"llm retry attempt={attempt}/{attempts} reason={reason} "
+                    f"backoff={backoff:.2f}s budget_left={deadline - time.monotonic():.2f}s"
+                )
+                await asyncio.sleep(backoff)
+
+            wire.attach(last_error, wire_data)
+            raise last_error
+        finally:
+            wire.finish(wire_token)
 
     async def aclose(self) -> None:
         """关闭底层 HTTP 连接池（吞掉关闭期异常）。"""

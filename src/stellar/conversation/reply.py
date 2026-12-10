@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 
 from stellar.core.contracts import Button, ReplyChannel, RequestContext
 from stellar.core.logging import get_logger
@@ -439,6 +440,7 @@ async def send_chunks(
     buttons: Sequence[Sequence[Button]] = (),
     at: bool = False,
     proactive_followups: bool = False,
+    on_sent: Callable[[int, int, str, bool, int], None] | None = None,
 ) -> int:
     """逐条发送分片，返回成功条数；任一条失败即停止（不做重试轰炸）。
 
@@ -450,6 +452,9 @@ async def send_chunks(
     ``proactive_followups`` 只作用于**第二条及之后**的分片：希望它们发成普通消息，
     别在客户端显示成一连串「回复 你」。第一条必须是带锚点的被动回复（那是这次对话的
     入口），所以这个标记永远不给第一条。通道不支持时忽略即可，不能因此丢消息。
+
+    ``on_sent`` 是逐条的观测回调 ``(序号, 总数, 正文, 是否成功, 毫秒)``，
+    序号从 0 开始；失败的那一条也会回调。它只服务于回复记录，异常一律吞掉。
     """
     sent = 0
     total = len(chunks)
@@ -458,6 +463,7 @@ async def send_chunks(
         chunk = clean_text(chunk)
         if not chunk:
             continue
+        started = time.monotonic()
         try:
             await channel.send(
                 ctx,
@@ -471,11 +477,30 @@ async def send_chunks(
                 f"reply send failed index={index + 1}/{total} err={type(exc).__name__}: {exc}",
                 extra={"session_key": ctx.session_key or "-", "stage": "reply"},
             )
+            _notify_sent(on_sent, index, total, chunk, False, int((time.monotonic() - started) * 1000))
             return sent
+        _notify_sent(on_sent, index, total, chunk, True, int((time.monotonic() - started) * 1000))
         sent += 1
         if interval_s > 0 and index < total - 1:
             await asyncio.sleep(interval_s)
     return sent
+
+
+def _notify_sent(
+    callback: Callable[[int, int, str, bool, int], None] | None,
+    index: int,
+    total: int,
+    chunk: str,
+    ok: bool,
+    ms: int,
+) -> None:
+    """把「发出去一条」交给回调；回调是旁路，不能影响发送结果。"""
+    if callback is None:
+        return
+    try:
+        callback(index, total, chunk, ok, ms)
+    except Exception as exc:  # 记录坏掉不该改变「发了几条」
+        _log.debug(f"send callback skipped err={type(exc).__name__}: {exc}")
 
 
 class ListReplyChannel:

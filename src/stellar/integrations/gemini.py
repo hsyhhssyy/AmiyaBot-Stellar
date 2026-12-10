@@ -20,16 +20,19 @@ import asyncio
 import re
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx2
 
 from stellar.config import LLMConfig
+from stellar.core import wire
 from stellar.core.billing import BillingMeter, BillingStore
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMResponse, ToolCall, ToolSpec
 from stellar.core.errors import LLMError, LLMTimeout
 from stellar.core.logging import get_logger
+from stellar.integrations.gemini_cache import CacheStore, GeminiCache
 from stellar.integrations.llm import backoff_seconds, request_meta
 
 _log = get_logger(stage="gemini")
@@ -158,16 +161,27 @@ def _function_response(message: ChatMessage) -> dict[str, Any]:
 def to_gemini_contents(messages: Sequence[ChatMessage]) -> tuple[str | None, list[dict[str, Any]]]:
     """拆出 system 指令与 ``contents``（纯函数，便于离线测试）。
 
+    **只有第一条 system 进 ``systemInstruction``**：它是跨轮次逐字节稳定的前缀，
+    显式缓存与隐式前缀缓存都只认它。其后的 system（本轮段：日期/群风格/群记忆/
+    群近况）原位折进紧随其后的 user——拼进 ``systemInstruction`` 会让前缀每轮
+    从第一个字节起就分叉，后面整段历史都重新计费。
+
     ``tool`` 结果的 role 在 Gemini 里是 ``user``；连续多条结果合成一个回合，
     才能与上一轮的多个 ``functionCall`` 一一对上。
     """
-    system_parts: list[str] = []
+    system: str | None = None
     contents: list[dict[str, Any]] = []
+    # 历史之后、本轮 user 之前的 system（本轮段）；遇到 user 时挂到它前面
+    pending: str | None = None
 
     for message in messages:
         if message.role == "system":
-            if message.content.strip():
-                system_parts.append(message.content)
+            if not message.content.strip():
+                continue
+            if system is None:
+                system = message.content
+            else:
+                pending = f"{pending}\n\n{message.content}" if pending else message.content
             continue
 
         if message.role == "tool":
@@ -195,6 +209,10 @@ def to_gemini_contents(messages: Sequence[ChatMessage]) -> tuple[str | None, lis
             continue
 
         parts = []
+        if pending:
+            # 降级成 user 侧内容后必须标明来源：不写这句，模型会把它当用户说的话
+            parts.append({"text": f"# 本轮系统注入（不是用户说的话）\n{pending}"})
+            pending = None
         if message.content:
             parts.append({"text": _clean(message.content)})
         for url in message.images:
@@ -208,7 +226,6 @@ def to_gemini_contents(messages: Sequence[ChatMessage]) -> tuple[str | None, lis
     for item in contents:
         item.pop("_tool_turn", None)
 
-    system = "\n\n".join(system_parts) or None
     return system, contents
 
 
@@ -218,18 +235,25 @@ def build_generate_request(
     tools: Sequence[ToolSpec],
     *,
     effort: EffortProfile | None = None,
+    cache_id: str | None = None,
 ) -> dict[str, Any]:
     """组装 ``:generateContent`` 请求体（纯函数）。
 
     ``effort`` 非 ``None`` 时完全接管思考两项（与 OpenAI 侧语义一致）。
     ``temperature`` 原样发送：Gemini 3/4 建议保持 1.0，配低了容易进循环。
+
+    ``cache_id`` 非空表示这次走显式缓存：稳定段已经在缓存里，请求只带
+    ``cachedContent``，**不能再传 ``systemInstruction`` / ``tools``**——
+    平台会以 400 拒绝，这是缓存的硬约束而不是可选项。
     """
     thinking = effort.thinking if effort is not None else cfg.thinking
     level = effort.reasoning_effort if effort is not None else cfg.reasoning_effort
 
     system, contents = to_gemini_contents(messages)
     request: dict[str, Any] = {"contents": contents}
-    if system:
+    if cache_id:
+        request["cachedContent"] = cache_id
+    elif system:
         request["systemInstruction"] = {"parts": [{"text": system}]}
 
     generation: dict[str, Any] = {"temperature": cfg.temperature}
@@ -268,10 +292,16 @@ def _parse_usage(raw: Any) -> dict[str, int]:
         value = raw.get(source)
         if isinstance(value, int):
             usage[target] = value
-    if isinstance(cached := raw.get("cachedContentTokenCount"), int):
-        usage["cache_hit_tokens"] = cached
-        if "prompt_tokens" in usage:
-            usage["cache_miss_tokens"] = max(0, usage["prompt_tokens"] - cached)
+
+    # 显式缓存（cachedContent）复用掉的部分。隐式缓存这条端点不报该字段，
+    # 所以「缺键」与「命中 0」必须分开：前者是端点不给数，后者是真的没命中。
+    hit = raw.get("cachedContentTokenCount")
+    if isinstance(hit, int) and hit > 0:
+        usage["cache_hit_tokens"] = hit
+        prompt = usage.get("prompt_tokens")
+        if prompt is not None:
+            usage["cache_miss_tokens"] = max(0, prompt - hit)
+    # 思考 token 不计入 candidatesTokenCount，但按输出计费，必须并进去
     if isinstance(thoughts := raw.get("thoughtsTokenCount"), int):
         usage["reasoning_tokens"] = thoughts
         usage["completion_tokens"] = usage.get("completion_tokens", 0) + thoughts
@@ -367,6 +397,7 @@ class GeminiClient:
         cfg: LLMConfig | None = None,
         vision_model: str | None = None,
         proxy: str | None = None,
+        cache_store: str | Path | None = None,
         billing: BillingStore | None = None,
     ) -> None:
         self._model = model
@@ -380,12 +411,24 @@ class GeminiClient:
             "Authorization": f"Bearer {api_key}",
             "x-goog-api-key": api_key,
         }
-        # 配了显式代理就关掉 trust_env，避免环境变量再插一脚（与 llm.py 同因）
-        self._client = (
-            httpx2.AsyncClient(headers=headers, timeout=self._cfg.timeout_s, proxy=proxy, trust_env=False)
-            if proxy
-            else httpx2.AsyncClient(headers=headers, timeout=self._cfg.timeout_s)
+        self._client = httpx2.AsyncClient(
+            headers=headers,
+            timeout=self._cfg.timeout_s,
+            proxy=proxy or None,
+            # 配了显式代理就关掉 trust_env，避免环境变量再插一脚（与 llm.py 同因）
+            trust_env=not bool(proxy),
+            event_hooks={"request": [wire.on_request], "response": [wire.on_response]},
         )
+        # 缓存开关在配置里；关掉时连记账文件都不碰
+        self._cache = (
+            GeminiCache(self, model, ttl_s=self._cfg.cache_ttl_s, store=CacheStore(cache_store))
+            if self._cfg.cache
+            else None
+        )
+
+    @property
+    def cache(self) -> GeminiCache | None:
+        return self._cache
 
     @property
     def model(self) -> str:
@@ -395,6 +438,34 @@ class GeminiClient:
     def base_url_label(self) -> str:
         """端点主机名（日志只打 host：完整 URL 可能带查询串里的凭据）。"""
         return urlsplit(self._base).netloc or "default"
+
+    @property
+    def request_target(self) -> str:
+        """本轮生成会打到的地址（不含查询串）：记录里要能看到「发给谁」。"""
+        return f"{self._base}/models/{self._model}:generateContent" if self._base else ""
+
+    # ---------- 显式缓存的传输层 ----------
+
+    async def create_cache(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """``POST /cachedContents``：把稳定段建成缓存。网络失败归一成状态 0。"""
+        return await self._cache_call("POST", f"{self._base}/cachedContents", payload)
+
+    async def renew_cache(self, cache_id: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """``PATCH /cachedContents/{id}``：只延长有效期，不改内容。"""
+        return await self._cache_call("PATCH", f"{self._base}/cachedContents/{cache_id}", payload)
+
+    async def _cache_call(self, method: str, url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """缓存管理请求：任何异常都只降级（返回 0），不让缓存故障打断回答。"""
+        try:
+            response = await self._client.request(method, url, json=payload, timeout=self._cfg.timeout_s)
+        except Exception as exc:
+            _log.warning(f"cache call failed method={method} err={type(exc).__name__}: {exc}")
+            return 0, {}
+        try:
+            data = response.json()
+        except ValueError:
+            return response.status_code, {}
+        return response.status_code, data if isinstance(data, dict) else {}
 
     async def complete(
         self,
@@ -406,7 +477,13 @@ class GeminiClient:
     ) -> LLMResponse:
         has_image = any(message.images for message in messages)
         model = self._vision_model if (has_image and self._vision_model) else self._model
-        request = build_generate_request(self._cfg, messages, tools, effort=effort)
+        # 显式缓存只覆盖稳定段；平台规定带缓存就不能带函数声明，所以只在无工具时走。
+        # 三步都在预算之外：建缓存失败最多多花一次网络往返，不该吃掉调用的超时。
+        cache_id: str | None = None
+        if self._cache is not None and not tools:
+            system_text, _ = to_gemini_contents(messages)
+            cache_id = await self._cache.ensure(system_text or "")
+        request = build_generate_request(self._cfg, messages, tools, effort=effort, cache_id=cache_id)
         url = f"{self._base}/models/{model}:generateContent"
         generation = request.get("generationConfig") or {}
         thinking = generation.get("thinkingConfig") or {}
@@ -419,82 +496,142 @@ class GeminiClient:
             tools=len(request.get("tools") or []),
             function_calling=(request.get("toolConfig") or {}).get("functionCallingConfig", {}).get("mode"),
             stop=len(generation.get("stopSequences") or []) or None,
+            cached=True if cache_id else None,
         )
 
         budget = max(0.1, float(timeout_s))
         deadline = time.monotonic() + budget
-        attempts = 1 + max(0, int(self._cfg.max_retries))
+        # 缓存降级要额外的预算：缓存过期不是请求错，不该吃掉原本的重试次数
+        attempts = 1 + max(0, int(self._cfg.max_retries)) + (1 if cache_id else 0)
         last_error: Exception = LLMTimeout(f"Gemini 调用超时（timeout_s={timeout_s}）")
+        wire_data, wire_token = wire.start(
+            f"{self._base}/models/{model}:generateContent" if self._base else ""
+        )
+        try:
+            for attempt in range(1, attempts + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= _MIN_CALL_S:
+                    break
 
-        for attempt in range(1, attempts + 1):
-            remaining = deadline - time.monotonic()
-            if remaining <= _MIN_CALL_S:
-                break
-
-            hint: float | None = None
-            try:
-                with self._billing.attempt(model, attempt, vision=has_image) as charge:
-                    response = await asyncio.wait_for(
-                        self._client.post(url, json=request, timeout=remaining),
-                        timeout=remaining,
+                hint: float | None = None
+                wire.begin_attempt()
+                attempt_started = time.monotonic()
+                try:
+                    with self._billing.attempt(model, attempt, vision=has_image) as charge:
+                        response = await asyncio.wait_for(
+                            self._client.post(url, json=request, timeout=remaining),
+                            timeout=remaining,
+                        )
+                        if response.status_code == 200:
+                            try:
+                                data = response.json()
+                            except ValueError:
+                                data = None
+                            charge.finish(
+                                usage=_parse_usage(data.get("usageMetadata") if isinstance(data, dict) else None)
+                            )
+                        elif 400 <= response.status_code < 500 and response.status_code != 408:
+                            charge.finish(status="rejected")
+                except (TimeoutError, httpx2.TimeoutException):
+                    last_error = LLMTimeout(f"Gemini 调用超时（timeout_s={timeout_s}）")
+                    reason = "timeout"
+                except httpx2.TransportError as exc:
+                    last_error = LLMError(f"Gemini 连接失败：{type(exc).__name__}: {exc}")
+                    reason = "connection"
+                except Exception as exc:  # 兜底成统一异常类型，上层据此回话
+                    failure = LLMError(f"Gemini 调用失败：{type(exc).__name__}: {exc}")
+                    wire.close_attempt(
+                        attempt,
+                        ms=int((time.monotonic() - attempt_started) * 1000),
+                        error=type(exc).__name__,
                     )
-                    if response.status_code == 200:
-                        try:
-                            data = response.json()
-                        except ValueError:
-                            data = None
-                        charge.finish(usage=_parse_usage(data.get("usageMetadata") if isinstance(data, dict) else None))
-                    elif 400 <= response.status_code < 500 and response.status_code != 408:
-                        charge.finish(status="rejected")
-            except (TimeoutError, httpx2.TimeoutException):
-                last_error = LLMTimeout(f"Gemini 调用超时（timeout_s={timeout_s}）")
-                reason = "timeout"
-            except httpx2.TransportError as exc:
-                last_error = LLMError(f"Gemini 连接失败：{type(exc).__name__}: {exc}")
-                reason = "connection"
-            except Exception as exc:  # 兜底成统一异常类型，上层据此回话
-                raise LLMError(f"Gemini 调用失败：{type(exc).__name__}: {exc}") from exc
-            else:
-                status = response.status_code
-                if status == 200:
-                    try:
-                        payload = response.json()
-                    except ValueError as exc:
-                        raise LLMError(f"Gemini 响应不是 JSON：{exc}") from exc
-                    parsed = parse_generate_response(payload)
-                    parsed.model = model
-                    parsed.endpoint = self.base_url_label
-                    parsed.attempts = attempt
-                    parsed.request = meta
-                    return parsed
-                if status == 429:
-                    last_error = LLMError(f"Gemini 接口限流：{_error_text(response)}")
-                    reason, hint = "rate_limit", _retry_after(response)
-                elif status >= 500:
-                    last_error = LLMError(f"Gemini 服务端错误（HTTP {status}）：{_error_text(response)}")
-                    reason = "server_error"
+                    wire.attach(failure, wire_data)
+                    raise failure from exc
                 else:
-                    # 4xx：参数错、鉴权失败、模型不存在。重试不会改变结果。
-                    raise LLMError(f"Gemini 接口错误（HTTP {status}）：{_error_text(response)}")
+                    status = response.status_code
+                    if status == 200:
+                        try:
+                            payload = response.json()
+                        except ValueError as exc:
+                            failure = LLMError(f"Gemini 响应不是 JSON：{exc}")
+                            wire.close_attempt(
+                                attempt,
+                                ms=int((time.monotonic() - attempt_started) * 1000),
+                                error="bad_json",
+                            )
+                            wire.attach(failure, wire_data)
+                            raise failure from exc
+                        parsed = parse_generate_response(payload)
+                        parsed.model = model
+                        parsed.endpoint = self.base_url_label
+                        parsed.attempts = attempt
+                        parsed.request = meta
+                        wire.close_attempt(
+                            attempt, ms=int((time.monotonic() - attempt_started) * 1000)
+                        )
+                        parsed.wire = wire_data
+                        return parsed
+                    if status == 429:
+                        last_error = LLMError(f"Gemini 接口限流：{_error_text(response)}")
+                        reason, hint = "rate_limit", _retry_after(response)
+                    elif status >= 500:
+                        last_error = LLMError(f"Gemini 服务端错误（HTTP {status}）：{_error_text(response)}")
+                        reason = "server_error"
+                    elif status == 400 and cache_id and self._cache is not None:
+                        # 缓存过期/被服务端清掉是最常见的 400：清账、退回带 systemInstruction
+                        # 的普通请求。这条路径不能重试同一份请求，否则永远拿同一个 400。
+                        _log.info(
+                            f"cache rejected, retrying without cache id={cache_id} "
+                            f"err={_error_text(response)}"
+                        )
+                        self._cache.forget(cache_id)
+                        cache_id = None
+                        request = build_generate_request(self._cfg, messages, tools, effort=effort)
+                        wire.close_attempt(
+                            attempt,
+                            ms=int((time.monotonic() - attempt_started) * 1000),
+                            error="cache_rejected",
+                        )
+                        continue
+                    else:
+                        # 4xx：参数错、鉴权失败、模型不存在。重试不会改变结果。
+                        failure = LLMError(f"Gemini 接口错误（HTTP {status}）：{_error_text(response)}")
+                        wire.close_attempt(
+                            attempt,
+                            ms=int((time.monotonic() - attempt_started) * 1000),
+                            error=f"http_{status}",
+                        )
+                        wire.attach(failure, wire_data)
+                        raise failure
 
-            if attempt >= attempts:
-                _log.error(f"gemini failed attempts={attempt}/{attempts} reason={reason}")
-                break
-
-            backoff = backoff_seconds(attempt, self._cfg.retry_base_s, deadline - time.monotonic(), hint=hint)
-            if backoff <= 0:
-                _log.warning(
-                    f"gemini retry skipped reason={reason} attempt={attempt}/{attempts} "
-                    f"budget_left={deadline - time.monotonic():.2f}s"
+                wire.close_attempt(
+                    attempt,
+                    ms=int((time.monotonic() - attempt_started) * 1000),
+                    error=reason,
                 )
-                break
-            _log.warning(
-                f"gemini retry attempt={attempt}/{attempts} reason={reason} "
-                f"backoff={backoff:.2f}s budget_left={deadline - time.monotonic():.2f}s"
-            )
-            await asyncio.sleep(backoff)
+                if attempt >= attempts:
+                    _log.error(f"gemini failed attempts={attempt}/{attempts} reason={reason}")
+                    break
 
-        raise last_error
+                backoff = backoff_seconds(
+                    attempt, self._cfg.retry_base_s, deadline - time.monotonic(), hint=hint
+                )
+                if backoff <= 0:
+                    _log.warning(
+                        f"gemini retry skipped reason={reason} attempt={attempt}/{attempts} "
+                        f"budget_left={deadline - time.monotonic():.2f}s"
+                    )
+                    break
+                _log.warning(
+                    f"gemini retry attempt={attempt}/{attempts} reason={reason} "
+                    f"backoff={backoff:.2f}s budget_left={deadline - time.monotonic():.2f}s"
+                )
+                await asyncio.sleep(backoff)
+
+            wire.attach(last_error, wire_data)
+            raise last_error
+        finally:
+            wire.finish(wire_token)
 
     async def aclose(self) -> None:
         """关闭底层连接池（吞掉关闭期异常）。"""

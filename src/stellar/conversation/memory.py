@@ -142,14 +142,28 @@ class SessionMemory:
         cfg: MemoryConfig,
         clock: Callable[[], float] = time.monotonic,
         store: SessionStore | None = None,
+        cfg_of: Callable[[str], MemoryConfig] | None = None,
     ) -> None:
         self._cfg = cfg
+        self._cfg_of = cfg_of
         self._clock = clock
         self._sessions: OrderedDict[str, _Record] = OrderedDict()
         # None = 纯内存（``memory.persist=false``），重启即忘
         self._store = store
         # 已经尝试过读盘的键（每会话只读一次，不在热路径上反复 stat）
         self._loaded: set[str] = set()
+
+    def _cfg_for(self, key: str) -> MemoryConfig:
+        """群会话按群解析记忆参数（``max_turns`` / ``idle_ttl_s`` / ``max_chars_per_message``）。"""
+        if self._cfg_of is None:
+            return self._cfg
+        parts = key.split(":", 2)
+        if len(parts) >= 2 and parts[0] in ("group", "ambient") and parts[1]:
+            try:
+                return self._cfg_of(parts[1])
+            except Exception:
+                return self._cfg
+        return self._cfg
 
     # ---------- 读 ----------
 
@@ -161,10 +175,11 @@ class SessionMemory:
         if record is None:
             return []
 
+        cfg = self._cfg_for(key)
         messages = list(record.turns)
         while messages and messages[0].role != "user":
             messages.pop(0)
-        return [self._trim_message(message) for message in messages]
+        return [self._trim_message(message, cfg) for message in messages]
 
     def size(self) -> int:
         """当前会话键数量。"""
@@ -186,7 +201,7 @@ class SessionMemory:
 
         record.turns.append(ChatMessage(role="user", content=user_text))
         record.turns.append(ChatMessage(role="assistant", content=answer))
-        self._trim(record.turns)
+        self._trim(record.turns, self._cfg_for(key))
 
         record.last_active = self._clock()
         self._sessions.move_to_end(key)
@@ -207,7 +222,7 @@ class SessionMemory:
         expired = [
             key
             for key, record in self._sessions.items()
-            if now - record.last_active > self._cfg.idle_ttl_s
+            if now - record.last_active > self._cfg_for(key).idle_ttl_s
         ]
         for key in expired:
             del self._sessions[key]
@@ -228,16 +243,17 @@ class SessionMemory:
         if loaded is None:
             return
         messages, age = loaded
-        if age > self._cfg.idle_ttl_s:
+        cfg = self._cfg_for(key)
+        if age > cfg.idle_ttl_s:
             # 盘上的已经是「半个多小时前」的对话，恢复它只会让模型把旧话题当刚才
             self._store.delete(key)
             return
         self._sessions[key] = _Record(turns=deque(messages), last_active=self._clock() - age)
-        self._trim(self._sessions[key].turns)
+        self._trim(self._sessions[key].turns, cfg)
 
-    def _trim(self, turns: deque[ChatMessage]) -> None:
+    def _trim(self, turns: deque[ChatMessage], cfg: MemoryConfig | None = None) -> None:
         """超过 ``max_turns`` 时成批裁掉，不在每个轮次都挪动历史开头。"""
-        limit = max(0, 2 * self._cfg.max_turns)
+        limit = max(0, 2 * (cfg or self._cfg).max_turns)
         if not limit or len(turns) <= limit:
             return
         chunk = min(_TRIM_CHUNK, max(2, limit // 2))
@@ -267,9 +283,9 @@ class SessionMemory:
                 return
             del self._sessions[oldest_key]
 
-    def _trim_message(self, message: ChatMessage) -> ChatMessage:
+    def _trim_message(self, message: ChatMessage, cfg: MemoryConfig | None = None) -> ChatMessage:
         """单条消息瘦身：超长时保留前 60% + 后 40%。"""
-        limit = self._cfg.max_chars_per_message
+        limit = (cfg or self._cfg).max_chars_per_message
         content = message.content
         if limit <= 0 or len(content) <= limit:
             return ChatMessage(

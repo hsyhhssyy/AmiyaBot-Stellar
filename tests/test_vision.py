@@ -209,6 +209,7 @@ class _RecordingAgent:
         group_memory: str | None = None,
         group_context: str | None = None,
         speak: bool = False,
+        **_extra: Any,
     ) -> AgentResult:
         self.calls.append(
             {

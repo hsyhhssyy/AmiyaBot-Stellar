@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from collections.abc import Sequence
@@ -120,16 +121,18 @@ class ToolRegistry:
         """
         timeouts = dict(server_timeouts or {})
         entries: list[tuple[ToolSession, MCPToolInfo]] = []
-        for session in sessions:
-            try:
-                infos = await session.list_tools()
-            except Exception as exc:  # 单个服务端失败只跳过
+        results = await asyncio.gather(
+            *(session.list_tools() for session in sessions),
+            return_exceptions=True,
+        )
+        for session, outcome in zip(sessions, results, strict=True):
+            if isinstance(outcome, BaseException):  # 单个服务端失败只跳过
                 _log.warning(
                     f"list_tools failed server={getattr(session, 'server', '?')} "
-                    f"err={type(exc).__name__}: {exc}"
+                    f"err={type(outcome).__name__}: {outcome}"
                 )
                 continue
-            for info in infos:
+            for info in outcome:
                 entries.append((session, info))
         return cls._from_entries(entries, timeouts)
 

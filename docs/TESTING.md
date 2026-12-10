@@ -32,8 +32,12 @@
 | 谁能 import 框架 | `ARCHITECTURE.md` §分层 | `test_isolation.py` |
 | 注释与文档的写法 | `AGENTS.md` §注释与文档 | `test_doc_hygiene.py` |
 | 配置结构、必填项、模板 | `CONFIGURATION.md` | `test_config.py` |
+| 分群全段覆盖（继承 / 恢复 / 版本冲突 / 值域） | `CONFIGURATION.md` §ambient | `test_group_config.py` |
+| 本群发言倾向内置自调节工具 | `BEHAVIOR.md` §5 | `test_group_tune.py` |
+| 分群屏蔽名单（两档语义、落盘、容错） | `BEHAVIOR.md` §5 | `test_blocklist.py` |
 | 保存后的热重载 | `OPERATIONS.md` §配置控制台 | `test_reload.py` |
-| 多套模型与群绑定 | `CONFIGURATION.md` §模型配置 | `test_profiles.py` |
+| 模型预设、角色组合、群绑定、旧写法折叠 | `MODELS.md`、`CONFIGURATION.md` §profiles | `test_profiles.py` |
+| 角色派发（对话 / 预筛 / 表情打标）与默认组合 | `MODELS.md` | `test_roles.py` |
 | 触发判定、叫名字、@ 别的机器人 | `BEHAVIOR.md` §1–4 | `test_summon.py`、`test_bot_filter.py` |
 | 机器人互刷熔断 | `BEHAVIOR.md` §4 | `test_loopguard.py` |
 | 旁听与主动接话 | `BEHAVIOR.md` §5 | `test_ambient.py` |
@@ -48,6 +52,7 @@
 | 思考档位与请求体 | `CONFIGURATION.md` §思考档位 | `test_thinking.py`、`test_llm_request.py` |
 | LLM 重试 | `CONFIGURATION.md` §llm | `test_llm_retry.py` |
 | Gemini 原生协议 | `UPSTREAM.md` §Gemini 原生协议 | `test_gemini.py` |
+| Gemini 显式缓存（记账 / 续期 / 降级） | `CACHING.md` | `test_gemini_cache.py` |
 | 回复分条 | `BEHAVIOR.md` §6 | `test_reply.py` |
 | 回复里的图片链接 | `BEHAVIOR.md` §9 | `test_reply_images.py` |
 | 按钮与票据 | `BEHAVIOR.md` §7 | `test_buttons.py` |
@@ -62,9 +67,10 @@
 | 联网搜索 | `BEHAVIOR.md` §12 | `test_websearch.py` |
 | API 费用账本 | `OPERATIONS.md` §费用 | `test_billing.py` |
 | 回复记录 | `OPERATIONS.md` §配置控制台 | `test_journal.py` |
+| HTTP 报文采集（URL / 状态 / 头 / 体、打码与截断） | `ARCHITECTURE.md` §核心契约 | `test_wire.py` |
 | 控制台 | `OPERATIONS.md` §配置控制台、`CONFIGURATION.md` §控制台前端 | `test_webui.py` |
-| 群配置探测与主动消息 | `BEHAVIOR.md` §6 | `test_group_state.py` |
-| 群名称解析 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
+| 群内状态探测与主动消息 | `BEHAVIOR.md` §6 | `test_group_state.py` |
+| 群名称 / 群档案 / 在群状态 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
 | 框架胶水层 | `UPSTREAM.md` | `test_qq_glue.py` |
 | 日志格式 | — | `test_logging.py` |
 

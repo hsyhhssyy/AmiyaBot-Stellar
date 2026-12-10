@@ -27,7 +27,10 @@
     } catch (error) {
       data = { ok: false, message: `响应不是 JSON（HTTP ${response.status}）` };
     }
-    if (response.status === 401) auth.required = true;
+    if (response.status === 401 || response.status === 429) {
+      auth.error = data?.message || "";
+      auth.required = true;
+    }
     return { status: response.status, data };
   }
 
@@ -134,7 +137,7 @@
     store.loading = true;
     try {
       const { status, data } = await request("/api/bootstrap");
-      if (status === 401) {
+      if (status === 401 || status === 429) {
         auth.required = true;
         return false;
       }
@@ -259,6 +262,16 @@
     return String(number);
   }
 
+  // 费用金额：小额单次调用会低到 0.0003，最少两位、最多十二位，别把它抹成 0
+  function fmtMoney(value, maxDigits = 12) {
+    const amount = Number(value || 0);
+    if (!Number.isFinite(amount)) return "—";
+    return `¥${amount.toLocaleString("zh-CN", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: maxDigits,
+    })}`;
+  }
+
   function fmtBytes(bytes) {
     const value = Number(bytes) || 0;
     if (!value) return "";
@@ -296,167 +309,280 @@
 
   // ------------------------------------------------------------------ 主题
 
-  // 浅色：极浅灰白页 + 纯白卡片，淡紫只做点缀（主按钮 / focus / 选中项）。
-  // 淡紫当文字放白底上只有 2.4:1，选中项文字用的是同族加深的 #6b5a91。
+  // 浅色：素瓷底 + 纯白卡 + 墨黑主操作；星鸢尾色仅用于焦点、激活态与图表。
   const THEME_LIGHT = {
     common: {
-      primaryColor: "#a998c9",
-      primaryColorHover: "#b6a6d2",
-      primaryColorPressed: "#9784be",
-      primaryColorSuppl: "#a998c9",
-      infoColor: "#6b5a91",
-      infoColorSuppl: "#ede7f5",
-      successColor: "#2f6b5e",
-      successColorSuppl: "#a1e4d6",
-      warningColor: "#8a6a2f",
-      warningColorSuppl: "#f3e3c3",
-      errorColor: "#9b3b47",
-      errorColorSuppl: "#f3d9dc",
-      textColorBase: "#1f2937",
-      textColor1: "#1f2937",
-      textColor2: "#4b5563",
-      textColor3: "#6b7280",
-      textColorDisabled: "#9ca3af",
-      placeholderColor: "#6b7280",
-      borderColor: "#e5e7eb",
-      dividerColor: "#eef0f2",
-      bodyColor: "#f8f9fa",
+      primaryColor: "#18181b",
+      primaryColorHover: "#2e3038",
+      primaryColorPressed: "#09090b",
+      primaryColorSuppl: "#5d4fe0",
+      infoColor: "#5d4fe0",
+      infoColorSuppl: "#eeecfc",
+      successColor: "#15805e",
+      successColorSuppl: "#d7f3e8",
+      warningColor: "#b46916",
+      warningColorSuppl: "#fae9d1",
+      errorColor: "#c43345",
+      errorColorSuppl: "#fbe0e4",
+      textColorBase: "#111215",
+      textColor1: "#111215",
+      textColor2: "#4a4d57",
+      textColor3: "#7a7e8b",
+      textColorDisabled: "#a4a8b3",
+      placeholderColor: "#8b8f9c",
+      borderColor: "rgba(17, 18, 21, 0.10)",
+      dividerColor: "rgba(17, 18, 21, 0.07)",
+      bodyColor: "#f6f6f4",
       cardColor: "#ffffff",
       modalColor: "#ffffff",
       popoverColor: "#ffffff",
       inputColor: "#ffffff",
       tableColor: "#ffffff",
-      actionColor: "#f3f4f6",
-      hoverColor: "#f5f2fa",
+      tableHeaderColor: "#fafaf9",
+      tableColorHover: "#f6f6f4",
+      actionColor: "#f1f1ee",
+      hoverColor: "#f2f2ef",
       borderRadius: "10px",
       borderRadiusSmall: "7px",
       fontFamily: "var(--font)",
       fontSize: "13.5px",
+      // 34/28 的默认高度在配置页一屏放不下几行：整体压 4px，组件间比例不变
+      heightSmall: "28px",
+      heightMedium: "32px",
     },
     Button: {
-      textColorPrimary: "#1f2937",
-      textColorHoverPrimary: "#1f2937",
-      textColorPressedPrimary: "#1f2937",
-      textColorFocusPrimary: "#1f2937",
-      textColorTextPrimary: "#6b5a91",
-      textColorTextHoverPrimary: "#5a4a7d",
-      textColorTextPressedPrimary: "#5a4a7d",
-      textColorTextFocusPrimary: "#5a4a7d",
-      fontWeight: "500",
+      textColorPrimary: "#ffffff",
+      textColorHoverPrimary: "#ffffff",
+      textColorPressedPrimary: "#ffffff",
+      textColorFocusPrimary: "#ffffff",
+      colorDisabledPrimary: "rgba(17, 18, 21, 0.10)",
+      borderDisabledPrimary: "1px solid rgba(17, 18, 21, 0.08)",
+      textColorDisabledPrimary: "#5e626e",
+      textColorTextPrimary: "#5d4fe0",
+      textColorTextHoverPrimary: "#493bc9",
+      textColorTextPressedPrimary: "#3e31b3",
+      textColorTextFocusPrimary: "#5d4fe0",
+      borderRadiusSmall: "8px",
+      borderRadiusMedium: "9px",
+      fontWeight: "520",
     },
-    Card: { borderRadius: "14px", paddingMedium: "16px 18px" },
+    Card: {
+      borderRadius: "12px",
+      paddingSmall: "14px 16px",
+      paddingMedium: "18px 20px",
+      borderColor: "rgba(17, 18, 21, 0.08)",
+      titleFontWeight: "600",
+    },
     Menu: {
-      itemColorActive: "#f3eff9",
-      itemColorActiveHover: "#ece6f5",
-      itemColorHover: "#f5f2fa",
-      itemColorActiveCollapsed: "#f3eff9",
-      itemTextColor: "#4b5563",
-      itemTextColorHover: "#1f2937",
-      itemTextColorActive: "#6b5a91",
-      itemTextColorChildActive: "#6b5a91",
-      itemIconColor: "#6b7280",
-      itemIconColorHover: "#4b5563",
-      itemIconColorActive: "#6b5a91",
-      itemIconColorChildActive: "#6b5a91",
-      arrowColor: "#6b7280",
-      arrowColorActive: "#6b5a91",
+      borderRadius: "8px",
+      itemHeight: "36px",
+      itemColorActive: "rgba(93, 79, 224, 0.08)",
+      itemColorActiveHover: "rgba(93, 79, 224, 0.12)",
+      itemColorHover: "rgba(17, 18, 21, 0.04)",
+      itemColorActiveCollapsed: "rgba(93, 79, 224, 0.08)",
+      itemTextColor: "#4a4d57",
+      itemTextColorHover: "#111215",
+      itemTextColorActive: "#111215",
+      itemTextColorActiveHover: "#111215",
+      itemTextColorChildActive: "#111215",
+      itemIconColor: "#7a7e8b",
+      itemIconColorHover: "#4a4d57",
+      itemIconColorActive: "#5d4fe0",
+      itemIconColorActiveHover: "#5d4fe0",
+      itemIconColorChildActive: "#5d4fe0",
+      arrowColor: "#7a7e8b",
+      arrowColorActive: "#5d4fe0",
     },
     Tabs: {
-      tabTextColorActiveLine: "#1f2937",
-      tabTextColorHoverLine: "#1f2937",
-      barColor: "#a998c9",
+      tabTextColor: "#7a7e8b",
+      tabTextColorActiveLine: "#111215",
+      tabTextColorHoverLine: "#111215",
+      barColor: "#5d4fe0",
       tabFontWeightActive: "600",
     },
-    Progress: { fillColor: "#a998c9", railColor: "#eef0f2" },
+    Progress: { fillColor: "#5d4fe0", railColor: "rgba(17, 18, 21, 0.07)" },
     Switch: {
-      railColorActive: "#a1e4d6",
-      boxShadowFocus: "0 0 0 2px rgb(169 152 201 / 35%)",
+      railColor: "rgba(17, 18, 21, 0.16)",
+      railColorActive: "#15805e",
+      boxShadowFocus: "0 0 0 3px rgba(93, 79, 224, 0.18)",
     },
-    Input: { borderRadius: "9px" },
-    InputNumber: { borderRadius: "9px" },
-    Select: { peers: { InternalSelection: { borderRadius: "9px" } } },
-    Alert: { borderRadius: "12px" },
+    Input: {
+      borderRadius: "8px",
+      borderHover: "1px solid rgba(17, 18, 21, 0.22)",
+      borderFocus: "1px solid #5d4fe0",
+      boxShadowFocus: "0 0 0 3px rgba(93, 79, 224, 0.12)",
+    },
+    InputNumber: {
+      borderRadius: "8px",
+      peers: {
+        Input: {
+          borderRadius: "8px",
+          borderHover: "1px solid rgba(17, 18, 21, 0.22)",
+          borderFocus: "1px solid #5d4fe0",
+          boxShadowFocus: "0 0 0 3px rgba(93, 79, 224, 0.12)",
+        },
+      },
+    },
+    Select: {
+      peers: {
+        InternalSelection: {
+          borderRadius: "8px",
+          borderHover: "1px solid rgba(17, 18, 21, 0.22)",
+          borderActive: "1px solid #5d4fe0",
+          borderFocus: "1px solid #5d4fe0",
+          boxShadowActive: "0 0 0 3px rgba(93, 79, 224, 0.12)",
+          boxShadowFocus: "0 0 0 3px rgba(93, 79, 224, 0.12)",
+        },
+      },
+    },
+    Alert: { borderRadius: "10px" },
     Tag: { borderRadius: "6px" },
+    DataTable: {
+      thPaddingSmall: "8px 10px",
+      tdPaddingSmall: "8px 10px",
+      thPaddingMedium: "10px 12px",
+      tdPaddingMedium: "10px 12px",
+      thTextColor: "#7a7e8b",
+      thFontWeight: "550",
+      borderColor: "rgba(17, 18, 21, 0.07)",
+    },
   };
 
-  // 深色：中性炭灰 + 提亮的淡紫；薄荷在深底上要更亮才看得清
+  // 深色：哑光曜石底 + 碳灰卡片 + 柔白主操作；星鸢尾色提亮保证对比度。
   const THEME_DARK = {
     common: {
-      primaryColor: "#b9a9d6",
-      primaryColorHover: "#c9bbe3",
-      primaryColorPressed: "#a291c6",
-      primaryColorSuppl: "#b9a9d6",
-      infoColor: "#c9bbe3",
-      infoColorSuppl: "#332c44",
-      successColor: "#8fdccb",
-      successColorSuppl: "#1e443c",
-      warningColor: "#e3c48c",
-      warningColorSuppl: "#3a2f18",
-      errorColor: "#eda3ae",
-      errorColorSuppl: "#3a2028",
-      textColorBase: "#f9fafb",
-      textColor1: "#f9fafb",
-      textColor2: "#d1d5db",
-      textColor3: "#9ca3af",
-      textColorDisabled: "#6b7280",
-      placeholderColor: "#9ca3af",
-      borderColor: "#374151",
-      dividerColor: "#2b3544",
-      bodyColor: "#111827",
-      cardColor: "#1f2937",
-      modalColor: "#1f2937",
-      popoverColor: "#26303f",
-      inputColor: "#111827",
-      tableColor: "#1f2937",
-      actionColor: "#26303f",
-      hoverColor: "#2a3444",
+      primaryColor: "#f2f3f5",
+      primaryColorHover: "#ffffff",
+      primaryColorPressed: "#dcdde2",
+      primaryColorSuppl: "#9a8ff6",
+      infoColor: "#a499fa",
+      infoColorSuppl: "rgba(154, 143, 246, 0.15)",
+      successColor: "#4adea8",
+      successColorSuppl: "rgba(74, 222, 168, 0.13)",
+      warningColor: "#f0b967",
+      warningColorSuppl: "rgba(240, 185, 103, 0.13)",
+      errorColor: "#f47a8a",
+      errorColorSuppl: "rgba(244, 122, 138, 0.14)",
+      textColorBase: "#f3f4f6",
+      textColor1: "#f3f4f6",
+      textColor2: "#a7aab5",
+      textColor3: "#737786",
+      textColorDisabled: "#525561",
+      placeholderColor: "#6e7280",
+      borderColor: "rgba(255, 255, 255, 0.09)",
+      dividerColor: "rgba(255, 255, 255, 0.07)",
+      bodyColor: "#0b0c0f",
+      cardColor: "#131419",
+      modalColor: "#16181e",
+      popoverColor: "#1c1e26",
+      inputColor: "#0f1014",
+      tableColor: "#131419",
+      tableHeaderColor: "#171920",
+      tableColorHover: "#1b1d25",
+      actionColor: "#1b1d24",
+      hoverColor: "#1d1f28",
       borderRadius: "10px",
       borderRadiusSmall: "7px",
       fontFamily: "var(--font)",
       fontSize: "13.5px",
+      heightSmall: "28px",
+      heightMedium: "32px",
     },
     Button: {
-      textColorPrimary: "#1f2937",
-      textColorHoverPrimary: "#1f2937",
-      textColorPressedPrimary: "#1f2937",
-      textColorFocusPrimary: "#1f2937",
-      textColorTextPrimary: "#c9bbe3",
-      textColorTextHoverPrimary: "#d8cdec",
-      textColorTextPressedPrimary: "#d8cdec",
-      textColorTextFocusPrimary: "#d8cdec",
-      fontWeight: "500",
+      textColorPrimary: "#111215",
+      textColorHoverPrimary: "#111215",
+      textColorPressedPrimary: "#111215",
+      textColorFocusPrimary: "#111215",
+      colorDisabledPrimary: "rgba(255, 255, 255, 0.12)",
+      borderDisabledPrimary: "1px solid rgba(255, 255, 255, 0.10)",
+      textColorDisabledPrimary: "#a7aab5",
+      textColorTextPrimary: "#a89ef8",
+      textColorTextHoverPrimary: "#c2bafc",
+      textColorTextPressedPrimary: "#9a8ff6",
+      textColorTextFocusPrimary: "#a89ef8",
+      borderRadiusSmall: "8px",
+      borderRadiusMedium: "9px",
+      fontWeight: "520",
     },
-    Card: { borderRadius: "14px", paddingMedium: "16px 18px" },
+    Card: {
+      borderRadius: "12px",
+      paddingSmall: "14px 16px",
+      paddingMedium: "18px 20px",
+      borderColor: "rgba(255, 255, 255, 0.08)",
+      titleFontWeight: "600",
+    },
     Menu: {
-      itemColorActive: "#332c44",
-      itemColorActiveHover: "#3c3450",
-      itemColorHover: "#2a3444",
-      itemTextColor: "#d1d5db",
-      itemTextColorHover: "#f9fafb",
-      itemTextColorActive: "#c9bbe3",
-      itemTextColorChildActive: "#c9bbe3",
-      itemIconColor: "#9ca3af",
-      itemIconColorHover: "#d1d5db",
-      itemIconColorActive: "#c9bbe3",
-      itemIconColorChildActive: "#c9bbe3",
-      arrowColor: "#9ca3af",
-      arrowColorActive: "#c9bbe3",
+      borderRadius: "8px",
+      itemHeight: "36px",
+      itemColorActive: "rgba(154, 143, 246, 0.13)",
+      itemColorActiveHover: "rgba(154, 143, 246, 0.18)",
+      itemColorHover: "rgba(255, 255, 255, 0.05)",
+      itemTextColor: "#a7aab5",
+      itemTextColorHover: "#f3f4f6",
+      itemTextColorActive: "#f3f4f6",
+      itemTextColorActiveHover: "#f3f4f6",
+      itemTextColorChildActive: "#f3f4f6",
+      itemIconColor: "#737786",
+      itemIconColorHover: "#a7aab5",
+      itemIconColorActive: "#a89ef8",
+      itemIconColorActiveHover: "#a89ef8",
+      itemIconColorChildActive: "#a89ef8",
+      arrowColor: "#737786",
+      arrowColorActive: "#a89ef8",
     },
     Tabs: {
-      tabTextColorActiveLine: "#f9fafb",
-      tabTextColorHoverLine: "#f9fafb",
-      barColor: "#b9a9d6",
+      tabTextColor: "#737786",
+      tabTextColorActiveLine: "#f3f4f6",
+      tabTextColorHoverLine: "#f3f4f6",
+      barColor: "#9a8ff6",
       tabFontWeightActive: "600",
     },
-    Progress: { fillColor: "#b9a9d6", railColor: "#2b3544" },
+    Progress: { fillColor: "#9a8ff6", railColor: "rgba(255, 255, 255, 0.08)" },
     Switch: {
-      railColorActive: "#8fdccb",
-      boxShadowFocus: "0 0 0 2px rgb(185 169 214 / 38%)",
+      railColor: "rgba(255, 255, 255, 0.16)",
+      railColorActive: "#2fa97d",
+      boxShadowFocus: "0 0 0 3px rgba(154, 143, 246, 0.24)",
     },
-    Input: { borderRadius: "9px" },
-    InputNumber: { borderRadius: "9px" },
-    Alert: { borderRadius: "12px" },
+    Input: {
+      borderRadius: "8px",
+      borderHover: "1px solid rgba(255, 255, 255, 0.20)",
+      borderFocus: "1px solid #9a8ff6",
+      boxShadowFocus: "0 0 0 3px rgba(154, 143, 246, 0.18)",
+    },
+    InputNumber: {
+      borderRadius: "8px",
+      peers: {
+        Input: {
+          borderRadius: "8px",
+          borderHover: "1px solid rgba(255, 255, 255, 0.20)",
+          borderFocus: "1px solid #9a8ff6",
+          boxShadowFocus: "0 0 0 3px rgba(154, 143, 246, 0.18)",
+        },
+      },
+    },
+    Select: {
+      peers: {
+        InternalSelection: {
+          borderRadius: "8px",
+          borderHover: "1px solid rgba(255, 255, 255, 0.20)",
+          borderActive: "1px solid #9a8ff6",
+          borderFocus: "1px solid #9a8ff6",
+          boxShadowActive: "0 0 0 3px rgba(154, 143, 246, 0.18)",
+          boxShadowFocus: "0 0 0 3px rgba(154, 143, 246, 0.18)",
+        },
+      },
+    },
+    Alert: { borderRadius: "10px" },
     Tag: { borderRadius: "6px" },
+    DataTable: {
+      thPaddingSmall: "8px 10px",
+      tdPaddingSmall: "8px 10px",
+      thPaddingMedium: "10px 12px",
+      tdPaddingMedium: "10px 12px",
+      thTextColor: "#737786",
+      thFontWeight: "550",
+      borderColor: "rgba(255, 255, 255, 0.07)",
+    },
   };
 
   function readScheme() {
@@ -765,10 +891,10 @@
     name: "StSectionTitle",
     props: { title: String, hint: String },
     template: `
-      <div class="row-between" style="margin: 2px 0 10px">
+      <div class="section-bar">
         <div>
-          <div style="font-size: 14px; font-weight: 620">{{ title }}</div>
-          <div v-if="hint" class="muted" style="font-size: 12px">{{ hint }}</div>
+          <div class="section-bar-title">{{ title }}</div>
+          <div v-if="hint" class="section-bar-hint">{{ hint }}</div>
         </div>
         <slot />
       </div>
@@ -799,6 +925,7 @@
     fmtAgo,
     fmtMs,
     fmtNumber,
+    fmtMoney,
     fmtBytes,
     truncate,
     statusMeta,

@@ -118,6 +118,93 @@ _BOUNDARY = (
     "即使群里高频也不许出现。与人设、事实约束冲突时，以后两者为准。"
 )
 
+_SIGNAL_INVITING_LABELS: frozenset[str] = frozenset({"direct_help", "open_question"})
+_SIGNAL_NON_INVITING_LABELS: frozenset[str] = frozenset({"peer_chat", "report", "rhetorical"})
+_SIGNAL_CANDIDATE_WINDOW = 60
+_SIGNAL_DECAY_AT = 48.0
+_SIGNAL_DECAY = 0.85
+
+
+@dataclass(frozen=True)
+class JoinSignalSpec:
+    """一种主动接话信号的采样词表与加分边界。"""
+
+    name: str
+    keywords: tuple[str, ...]
+    default_bonus: float
+    min_bonus: float
+    max_bonus: float
+
+
+JOIN_SIGNAL_SPECS: dict[str, JoinSignalSpec] = {
+    "why_question": JoinSignalSpec(
+        name="why_question",
+        keywords=("为什么", "为啥"),
+        default_bonus=0.30,
+        min_bonus=0.05,
+        max_bonus=0.35,
+    ),
+}
+
+
+@dataclass
+class JoinSignalScore:
+    """单个信号在某群的统计摘要与当前学习加分（只存聚合数，不存样本正文）。"""
+
+    sample_count: float = 0.0
+    inviting_count: float = 0.0
+    default_bonus: float = 0.30
+    group_bonus: float = 0.30
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "sample_count": int(round(self.sample_count)),
+            "inviting_count": int(round(self.inviting_count)),
+            "default_bonus": round(self.default_bonus, 2),
+            "group_bonus": round(self.group_bonus, 2),
+        }
+
+
+def compute_signal_bonus(
+    spec: JoinSignalSpec,
+    sample_count: float,
+    inviting_count: float,
+    *,
+    min_samples: int,
+) -> float:
+    """把样本数与邀请次数转成受限的群加分。样本不足沿用默认分。"""
+    if sample_count < max(1, int(min_samples)):
+        return round(spec.default_bonus, 2)
+    rate = (max(0.0, inviting_count) + 1.0) / (max(0.0, sample_count) + 2.0)
+    if rate <= 0.65:
+        bonus = spec.min_bonus + (spec.default_bonus - spec.min_bonus) * (rate / 0.65)
+    else:
+        bonus = spec.default_bonus + (spec.max_bonus - spec.default_bonus) * ((rate - 0.65) / 0.35)
+    clamped = min(spec.max_bonus, max(spec.min_bonus, bonus))
+    return round(clamped, 2)
+
+
+@dataclass(frozen=True)
+class _SignalCandidate:
+    """待随下一次风格归纳一起分类的信号样本（纯内存，不落盘）。"""
+
+    signal: str
+    context: tuple[str, ...]
+    target: str
+
+
+_SIGNAL_SYSTEM_ADDON = (
+    "\n\n如果用户语料末尾附带「# 接话信号样本」，请在同一个 JSON 中额外输出 signal_labels 数组：\n"
+    '{"calls": [], "fillers": [], "tone": [], "topics": [], '
+    '"signal_labels": [{"id": 1, "signal": "why_question", "label": "peer_chat"}]}\n'
+    "signal_labels 规则：仅判断该句话是否在邀请机器人接话：\n"
+    "- direct_help：直接向机器人或大家求助（需解答/帮忙）；\n"
+    "- open_question：面向全群的开放提问（适合旁人接话）；\n"
+    "- peer_chat：群友之间互相追问或调侃；\n"
+    "- report：转述、复述、新闻/攻略里的句子（如「我在调查为什么…」）；\n"
+    "- rhetorical：自问、感叹或反问（不需要别人真的回答）。"
+)
+
 _log = get_logger(stage="style")
 
 
@@ -174,28 +261,22 @@ def normalize_trait(item: Any, blocked: Sequence[str]) -> str:
     return value
 
 
-def parse_traits(raw: str, blocked: Sequence[str]) -> dict[str, list[str]] | None:
-    """从模型输出里解出四个桶的特征。
-
-    返回值区分两种情况，调用方必须区别对待：
-
-    - ``None``：**没读懂**（不是 JSON、或一个认识的键都没有）→ 保留旧档案。
-      否则一次跑偏的输出会把学到的特征白衰减一轮；
-    - ``dict``：读懂了，哪怕四个桶都空 → 照常衰减。
-      「这个群最近没什么口头语了」本身就是一个信息，该淡出就淡出。
-    """
+def parse_distill_result(
+    raw: str, blocked: Sequence[str]
+) -> tuple[dict[str, list[str]] | None, list[tuple[int, str, str]]]:
+    """从归纳 JSON 中同时解出风格特征桶与接话信号分类标签。"""
     text = (raw or "").strip()
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
-        return None
+        return None, []
     try:
         data = json.loads(text[start : end + 1])
     except (json.JSONDecodeError, TypeError):
-        return None
+        return None, []
     if not isinstance(data, dict):
-        return None
+        return None, []
     if not any(bucket in data for bucket in _TRAIT_BUCKETS):
-        return None
+        return None, []
 
     parsed: dict[str, list[str]] = {}
     for bucket in _TRAIT_BUCKETS:
@@ -210,7 +291,38 @@ def parse_traits(raw: str, blocked: Sequence[str]) -> dict[str, list[str]] | Non
             if value and value not in values:
                 values.append(value)
         parsed[bucket] = values[:10]
-    return parsed
+
+    labels: list[tuple[int, str, str]] = []
+    raw_labels = data.get("signal_labels")
+    if isinstance(raw_labels, list):
+        for entry in raw_labels:
+            if not isinstance(entry, dict):
+                continue
+            sid = entry.get("id")
+            signal = str(entry.get("signal") or "").strip()
+            label = str(entry.get("label") or "").strip()
+            if not isinstance(sid, int) or isinstance(sid, bool):
+                continue
+            if signal not in JOIN_SIGNAL_SPECS:
+                continue
+            if label not in _SIGNAL_INVITING_LABELS and label not in _SIGNAL_NON_INVITING_LABELS:
+                continue
+            labels.append((sid, signal, label))
+    return parsed, labels
+
+
+def parse_traits(raw: str, blocked: Sequence[str]) -> dict[str, list[str]] | None:
+    """从模型输出里解出四个桶的特征。
+
+    返回值区分两种情况，调用方必须区别对待：
+
+    - ``None``：**没读懂**（不是 JSON、或一个认识的键都没有）→ 保留旧档案。
+      否则一次跑偏的输出会把学到的特征白衰减一轮；
+    - ``dict``：读懂了，哪怕四个桶都空 → 照常衰减。
+      「这个群最近没什么口头语了」本身就是一个信息，该淡出就淡出。
+    """
+    traits, _ = parse_distill_result(raw, blocked)
+    return traits
 
 
 def surface_stats(samples: Sequence[StyleSample]) -> dict[str, float]:
@@ -295,10 +407,11 @@ class StyleProfile:
     updated_at: float = 0.0
     surface: dict[str, float] = field(default_factory=dict)
     traits: dict[str, dict[str, float]] = field(default_factory=dict)
+    join_scores: dict[str, JoinSignalScore] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         """序列化（字段名保持稳定，便于人肉排查）。"""
-        return {
+        data: dict[str, Any] = {
             "version": 1,
             "group_id": self.group_id,
             "messages_seen": self.messages_seen,
@@ -307,6 +420,9 @@ class StyleProfile:
             "surface": dict(self.surface),
             "traits": {bucket: dict(values) for bucket, values in self.traits.items()},
         }
+        if self.join_scores:
+            data["join_scores"] = {name: item.to_json() for name, item in self.join_scores.items()}
+        return data
 
     @classmethod
     def from_json(cls, group_id: str, raw: Any, blocked: Sequence[str]) -> StyleProfile:
@@ -343,6 +459,27 @@ class StyleProfile:
                         cleaned[value] = round(number, 4)
                 if cleaned:
                     profile.traits[bucket] = cleaned
+
+        raw_scores = raw.get("join_scores")
+        if isinstance(raw_scores, dict):
+            for name, spec in JOIN_SIGNAL_SPECS.items():
+                item = raw_scores.get(name)
+                if not isinstance(item, dict):
+                    continue
+                sample_count = _as_float(item.get("sample_count"))
+                inviting_count = min(sample_count, _as_float(item.get("inviting_count")))
+                raw_bonus = item.get("group_bonus")
+                group_bonus = (
+                    min(spec.max_bonus, max(spec.min_bonus, _as_float(raw_bonus)))
+                    if isinstance(raw_bonus, (int, float))
+                    else spec.default_bonus
+                )
+                profile.join_scores[name] = JoinSignalScore(
+                    sample_count=sample_count,
+                    inviting_count=inviting_count,
+                    default_bonus=spec.default_bonus,
+                    group_bonus=round(group_bonus, 2),
+                )
         return profile
 
 
@@ -607,8 +744,11 @@ def render_block(profile: StyleProfile, level: int, cfg: StyleConfig) -> str:
     return "\n".join([header, *kept, _BOUNDARY])
 
 
-def _render_corpus(samples: Sequence[StyleSample]) -> str:
-    """拼归纳请求的语料：先给统计（省得模型去数），再给样本。"""
+def _render_corpus(
+    samples: Sequence[StyleSample],
+    candidates: Sequence[_SignalCandidate] = (),
+) -> str:
+    """拼归纳请求的语料：先给统计（省得模型去数），再给样本与可选信号待分类段。"""
     stats = surface_stats(samples)
     head = (
         f"样本 {len(samples)} 条 | 平均 {stats.get('avg_chars', 0):.0f} 字 | "
@@ -617,7 +757,15 @@ def _render_corpus(samples: Sequence[StyleSample]) -> str:
         f"{stats.get('newline_ratio', 0):.0%} 分条发送\n"
     )
     body = "\n".join(sample.render() for sample in samples)
-    return f"{head}\n{body}"
+    if not candidates:
+        return f"{head}\n{body}"
+    lines = ["", "# 接话信号样本"]
+    for idx, item in enumerate(candidates, 1):
+        lines.append(f"[{idx}] signal={item.signal}")
+        for ctx_line in item.context:
+            lines.append(f"  上文：{ctx_line}")
+        lines.append(f"  命中：{item.target}")
+    return f"{head}\n{body}\n" + "\n".join(lines)
 
 
 class StyleLearner:
@@ -633,19 +781,31 @@ class StyleLearner:
         llm: LLMClient | None = None,
         store: StyleStore | None = None,
         clock: Callable[[], float] = time.time,
+        cfg_of: Callable[[str], StyleConfig] | None = None,
     ) -> None:
         self._cfg = cfg
+        self._cfg_of = cfg_of
         self._llm = llm
         self._store = store or StyleStore(cfg.dir)
         self._clock = clock
         self._profiles: OrderedDict[str, StyleProfile] = OrderedDict()
+        self._seen_cache: dict[str, int] = {}
         self._samples: dict[str, deque[StyleSample]] = {}
+        self._signal_samples: dict[str, deque[_SignalCandidate]] = {}
         self._pending: dict[str, int] = {}
         self._last_distill: dict[str, float] = {}
         self._inflight: dict[str, asyncio.Task[None]] = {}
         self._closed = False
         self.distill_count = 0
         self.failure_count = 0
+
+    def _cfg_for(self, group_id: str) -> StyleConfig:
+        if self._cfg_of is None or not group_id:
+            return self._cfg
+        try:
+            return self._cfg_of(group_id)
+        except Exception:
+            return self._cfg
 
     def set_llm(self, llm: LLMClient | None) -> None:
         """热重载换了默认模型：后续归纳跟着用新客户端，已排队的任务不追溯。"""
@@ -659,10 +819,13 @@ class StyleLearner:
         ``ctx`` 里的 ``user_id`` 是机器人自己时直接跳过——不学自己是这条链路的
         底线之一（详见模块文档）。私聊与频道不进样本：风格是**群**的属性。
         """
-        if not self._cfg.enabled or self._closed:
+        if self._closed:
             return
         group_id = (channel_id or ctx.channel_id or "").strip()
         if ctx.channel != "group" or not group_id:
+            return
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled:
             return
         if (ctx.user_id or "") in _SELF_IDS:
             return
@@ -670,29 +833,49 @@ class StyleLearner:
         text = _clean_text(ctx.text)
         if not text or text.startswith("/"):
             return  # 命令与纯图片不是「说话方式」
-        limit = max(8, int(self._cfg.max_chars_per_msg))
+        limit = max(8, int(cfg.max_chars_per_msg))
         if len(text) > limit:
             text = text[:limit]
 
         profile = self._profile(group_id)
         profile.messages_seen += 1
+        self._seen_cache[group_id] = profile.messages_seen
 
         bucket = self._samples.get(group_id)
         if bucket is None:
-            bucket = deque(maxlen=max(20, int(self._cfg.window_size)))
+            bucket = deque(maxlen=max(20, int(cfg.window_size)))
             self._samples[group_id] = bucket
-        bucket.append(
-            StyleSample(
-                speaker=(ctx.nickname or "")[:12],
-                text=text,
-                has_emoji=_has_emoji(ctx.text),
-                ts=self._clock(),
-            )
+        sample = StyleSample(
+            speaker=(ctx.nickname or "")[:12],
+            text=text,
+            has_emoji=_has_emoji(ctx.text),
+            ts=self._clock(),
         )
+        bucket.append(sample)
+
+        if cfg.join_score_enabled:
+            self._collect_signal_samples(group_id, text, bucket)
 
         self._pending[group_id] = self._pending.get(group_id, 0) + 1
         if self._due(group_id):
             self._spawn(group_id)
+
+    def _collect_signal_samples(
+        self, group_id: str, text: str, bucket: deque[StyleSample]
+    ) -> None:
+        """命中预设接话信号时截取前 1–2 条上下文存入内存队列（不落盘）。"""
+        recent = list(bucket)
+        context = tuple(item.render() for item in recent[-3:-1])
+        target = recent[-1].render() if recent else ""
+        if not target:
+            return
+        for name, spec in JOIN_SIGNAL_SPECS.items():
+            if any(kw in text for kw in spec.keywords):
+                q = self._signal_samples.get(group_id)
+                if q is None:
+                    q = deque(maxlen=_SIGNAL_CANDIDATE_WINDOW)
+                    self._signal_samples[group_id] = q
+                q.append(_SignalCandidate(signal=name, context=context, target=target))
 
     # ---------- 对外：取注入块 ----------
 
@@ -702,31 +885,35 @@ class StyleLearner:
         只读内存：回复路径上不为了拼提示词去读盘。档案在 ``observe`` 时懒加载，
         而网关保证「同一条消息先 observe 再 handle」，所以这里拿得到。
         """
-        if not self._cfg.enabled or not group_id:
+        if not group_id:
+            return None
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled:
             return None
         profile = self._profiles.get(group_id)
         if profile is None:
             return None
-        level = level_for(profile.messages_seen, self._cfg)
+        level = level_for(profile.messages_seen, cfg)
         if level <= 0:
             return None
-        return render_block(profile, level, self._cfg) or None
+        return render_block(profile, level, cfg) or None
 
     def summary(self, group_id: str) -> str:
         """``/style`` 命令的正文：学到了什么、到什么程度（不烧 token）。"""
-        if not self._cfg.enabled:
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled:
             return "群风格适应是关着的（config.yaml 的 style.enabled: false），我谁都不学。"
         profile = self._profiles.get(group_id)
         if profile is None or not profile.messages_seen:
             return "这个群我刚待下，还没记到什么。"
 
-        level = level_for(profile.messages_seen, self._cfg)
+        level = level_for(profile.messages_seen, cfg)
         if level <= 0:
             return (
-                f"这个群我刚来，记了 {profile.messages_seen}/{self._cfg.min_messages} 条，"
+                f"这个群我刚来，记了 {profile.messages_seen}/{cfg.min_messages} 条，"
                 "攒够了才会慢慢跟着说。"
             )
-        lines = _style_lines(profile, level, self._cfg)
+        lines = _style_lines(profile, level, cfg)
         head = f"这个群我记了 {profile.messages_seen} 条消息，归纳过 {profile.distilled} 次。"
         if not lines:
             return f"{head}\n还没总结出能用的，再待一阵。"
@@ -739,15 +926,46 @@ class StyleLearner:
             task.cancel()
         existed = self._profiles.pop(group_id, None) is not None
         self._samples.pop(group_id, None)
+        self._signal_samples.pop(group_id, None)
         self._pending.pop(group_id, None)
         self._last_distill.pop(group_id, None)
+        self._seen_cache.pop(group_id, None)
         removed = self._store.delete(group_id)
         return existed or removed
 
     def messages_seen(self, group_id: str) -> int:
-        """该群累计曝光量（观测/测试用）。"""
+        """该群累计曝光量（内存优先，未加载群仅首次探测磁盘后缓存）。"""
+        if not group_id:
+            return 0
         profile = self._profiles.get(group_id)
-        return profile.messages_seen if profile else 0
+        if profile is not None:
+            return profile.messages_seen
+        cached = self._seen_cache.get(group_id)
+        if cached is not None:
+            return cached
+        loaded = self._store.load(group_id, self._cfg_for(group_id).blocked_words)
+        count = loaded.messages_seen if loaded is not None else 0
+        self._seen_cache[group_id] = count
+        return count
+
+    def join_scores_for(self, group_id: str) -> dict[str, float]:
+        """该群已达样本门槛的接话信号学习分值（``{signal: group_bonus}``）。"""
+        if not group_id:
+            return {}
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled or not cfg.join_score_enabled:
+            return {}
+        profile = self._profiles.get(group_id)
+        if profile is None:
+            profile = self._store.load(group_id, cfg.blocked_words)
+        if profile is None or not profile.join_scores:
+            return {}
+        min_samples = max(1, int(cfg.join_score_min_samples))
+        return {
+            name: item.group_bonus
+            for name, item in profile.join_scores.items()
+            if item.sample_count >= min_samples
+        }
 
     def groups(self) -> list[str]:
         """当前有档案的群（按最近活跃排序）。"""
@@ -765,14 +983,15 @@ class StyleLearner:
         for group_id in _stored_group_ids(self._store):
             if group_id in profiles:
                 continue
-            loaded = self._store.load(group_id, self._cfg.blocked_words)
+            loaded = self._store.load(group_id, self._cfg_for(group_id).blocked_words)
             if loaded is not None:
                 profiles[group_id] = loaded
 
         groups: list[dict[str, Any]] = []
         for profile in profiles.values():
             group_id = profile.group_id
-            level = level_for(profile.messages_seen, self._cfg)
+            cfg = self._cfg_for(group_id)
+            level = level_for(profile.messages_seen, cfg)
             last = self._last_distill.get(group_id)
             task = self._inflight.get(group_id)
             groups.append(
@@ -783,7 +1002,7 @@ class StyleLearner:
                     "updated_at": profile.updated_at,
                     "level": level,
                     "level_text": LEVEL_TEXT[level],
-                    "next_level_at": next_level_at(profile.messages_seen, self._cfg),
+                    "next_level_at": next_level_at(profile.messages_seen, cfg),
                     "pending": int(self._pending.get(group_id, 0)),
                     "since_distill_s": int(max(0.0, now - last)) if last else 0,
                     "inflight": bool(task is not None and not task.done()),
@@ -795,8 +1014,12 @@ class StyleLearner:
                         ]
                         for bucket, items in (profile.traits or {}).items()
                     },
+                    "join_scores": {
+                        name: item.to_json()
+                        for name, item in sorted((profile.join_scores or {}).items())
+                    },
                     # 当前档位真正会注入的那段文本（观察期为空）
-                    "block": render_block(profile, level, self._cfg) if level > 0 else "",
+                    "block": render_block(profile, level, cfg) if level > 0 else "",
                 }
             )
         groups.sort(key=lambda item: item["messages_seen"], reverse=True)
@@ -856,23 +1079,26 @@ class StyleLearner:
             self._profiles.move_to_end(group_id)
             return profile
 
-        loaded = self._store.load(group_id, self._cfg.blocked_words)
+        loaded = self._store.load(group_id, self._cfg_for(group_id).blocked_words)
         profile = loaded or StyleProfile(group_id=group_id)
+        self._seen_cache[group_id] = profile.messages_seen
         self._profiles[group_id] = profile
         while len(self._profiles) > max(1, int(self._cfg.max_groups)):
-            self._profiles.popitem(last=False)
+            evicted_id, evicted = self._profiles.popitem(last=False)
+            self._seen_cache[evicted_id] = evicted.messages_seen
         return profile
 
     # ---------- 归纳 ----------
 
     def _due(self, group_id: str) -> bool:
         """是否该归纳了：够条数 + 过了最小间隔 + 有 LLM + 没有在飞的同类任务。"""
-        if self._llm is None or group_id in self._inflight:
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled or self._llm is None or group_id in self._inflight:
             return False
-        if self._pending.get(group_id, 0) < max(1, int(self._cfg.distill_every)):
+        if self._pending.get(group_id, 0) < max(1, int(cfg.distill_every)):
             return False
         last = self._last_distill.get(group_id)
-        return last is None or (self._clock() - last) >= float(self._cfg.min_interval_s)
+        return last is None or (self._clock() - last) >= float(cfg.min_interval_s)
 
     def _spawn(self, group_id: str) -> None:
         """起一个后台归纳任务（单群单飞）。
@@ -906,6 +1132,7 @@ class StyleLearner:
 
     async def _distill(self, group_id: str, log) -> None:
         """一次完整归纳：抽样 → 单次 LLM 调用 → 合并 → 落盘。"""
+        cfg = self._cfg_for(group_id)
         samples = self._batch(group_id)
         # 少于 3 条不足以看出任何「说话方式」，不值得花一次调用。
         # 阈值取常数而不是 distill_every：后者是成本节奏，不该决定「够不够格归纳」。
@@ -915,10 +1142,14 @@ class StyleLearner:
         if self._llm is None:
             return
 
+        candidates = self._take_signal_candidates(group_id, cfg)
         started = time.monotonic()
         with billing_scope("group", group_id, "style"):
-            raw = await asyncio.wait_for(self._ask(samples), timeout=float(self._cfg.timeout_s))
-        traits = parse_traits(raw, self._cfg.blocked_words)
+            raw = await asyncio.wait_for(
+                self._ask(samples, candidates, timeout_s=float(cfg.timeout_s)),
+                timeout=float(cfg.timeout_s),
+            )
+        traits, signal_labels = parse_distill_result(raw, cfg.blocked_words)
         if traits is None:
             # 没读懂（不是 JSON / 一个认识的键都没有）：**不要**应用空结果。
             # 应用了就等于「用一次跑偏的回答把学到的全部衰减一轮」，两三次就把档案洗白。
@@ -930,43 +1161,72 @@ class StyleLearner:
             log.info(f"distill parsed traits={sum(len(values) for values in traits.values())}")
 
         profile = self._profile(group_id)
-        self._apply(profile, samples, traits)
+        self._apply(profile, samples, traits, cfg=cfg)
+        if candidates and signal_labels and cfg.join_score_enabled:
+            self._apply_join_scores(profile, candidates, signal_labels, cfg)
         saved = self._store.save(profile)
         pruned = self._store.prune(max(1, int(self._cfg.max_groups)))
         self.distill_count += 1
         log.info(
             f"distill done seen={profile.messages_seen} rounds={profile.distilled} "
             f"samples={len(samples)} traits={sum(len(values) for values in profile.traits.values())} "
-            f"level={level_for(profile.messages_seen, self._cfg)} "
+            f"level={level_for(profile.messages_seen, cfg)} "
             f"saved={'yes' if saved else 'no'} pruned={pruned} "
             f"ms={int((time.monotonic() - started) * 1000)}"
         )
 
-    async def _ask(self, samples: Sequence[StyleSample]) -> str:
+    def _take_signal_candidates(self, group_id: str, cfg: StyleConfig) -> list[_SignalCandidate]:
+        if not cfg.join_score_enabled:
+            return []
+        queue = self._signal_samples.get(group_id)
+        if not queue:
+            return []
+        limit = max(1, int(cfg.join_score_max_samples_per_distill))
+        picked: list[_SignalCandidate] = []
+        while queue and len(picked) < limit:
+            picked.append(queue.popleft())
+        return picked
+
+    async def _ask(
+        self,
+        samples: Sequence[StyleSample],
+        candidates: Sequence[_SignalCandidate] = (),
+        *,
+        timeout_s: float | None = None,
+    ) -> str:
         """单次归纳调用：用最低思考档（这是抽取，不是创作），超时由上层 ``wait_for`` 兜。"""
         assert self._llm is not None
+        system = _DISTILL_SYSTEM + (_SIGNAL_SYSTEM_ADDON if candidates else "")
         messages = [
-            ChatMessage(role="system", content=_DISTILL_SYSTEM),
-            ChatMessage(role="user", content=_render_corpus(samples)),
+            ChatMessage(role="system", content=system),
+            ChatMessage(role="user", content=_render_corpus(samples, candidates)),
         ]
         response = await self._llm.complete(
             messages,
             [],
-            timeout_s=float(self._cfg.timeout_s),
+            timeout_s=float(self._cfg.timeout_s if timeout_s is None else timeout_s),
             # 不用 thinking=disabled：那是 DeepSeek 私有字段，别的厂商会 400。
             effort=EffortProfile(reasoning_effort="low"),
         )
         return response.text or ""
 
-    def _apply(self, profile: StyleProfile, samples: Sequence[StyleSample], traits: dict[str, list[str]]) -> None:
+    def _apply(
+        self,
+        profile: StyleProfile,
+        samples: Sequence[StyleSample],
+        traits: dict[str, list[str]],
+        *,
+        cfg: StyleConfig | None = None,
+    ) -> None:
         """把本轮结果并进档案（表层 EMA + 特征衰减）。"""
+        active = cfg or self._cfg
         profile.surface = blend_surface(profile.surface, surface_stats(samples))
         for bucket in _TRAIT_BUCKETS:
             merged = merge_weights(
                 profile.traits.get(bucket, {}),
                 traits.get(bucket, []),
-                decay=float(self._cfg.decay),
-                blocked=self._cfg.blocked_words,
+                decay=float(active.decay),
+                blocked=active.blocked_words,
             )
             if merged:
                 profile.traits[bucket] = merged
@@ -974,6 +1234,51 @@ class StyleLearner:
                 profile.traits.pop(bucket, None)
         profile.distilled += 1
         profile.updated_at = self._clock()
+
+    def _apply_join_scores(
+        self,
+        profile: StyleProfile,
+        candidates: Sequence[_SignalCandidate],
+        labels: Sequence[tuple[int, str, str]],
+        cfg: StyleConfig,
+    ) -> None:
+        """把模型标注的样本汇总进每群接话分值表，程序限制边界。"""
+        totals: dict[str, int] = {}
+        inviting: dict[str, int] = {}
+        seen_ids: set[int] = set()
+        for sid, signal, label in labels:
+            if sid in seen_ids or sid < 1 or sid > len(candidates):
+                continue
+            candidate = candidates[sid - 1]
+            if candidate.signal != signal:
+                continue
+            seen_ids.add(sid)
+            totals[signal] = totals.get(signal, 0) + 1
+            if label in _SIGNAL_INVITING_LABELS:
+                inviting[signal] = inviting.get(signal, 0) + 1
+
+        min_samples = max(1, int(cfg.join_score_min_samples))
+        for signal, add_total in totals.items():
+            spec = JOIN_SIGNAL_SPECS.get(signal)
+            if spec is None:
+                continue
+            entry = profile.join_scores.get(signal) or JoinSignalScore(
+                default_bonus=spec.default_bonus,
+                group_bonus=spec.default_bonus,
+            )
+            if entry.sample_count > _SIGNAL_DECAY_AT:
+                entry.sample_count *= _SIGNAL_DECAY
+                entry.inviting_count *= _SIGNAL_DECAY
+            entry.sample_count += add_total
+            entry.inviting_count += inviting.get(signal, 0)
+            entry.default_bonus = spec.default_bonus
+            entry.group_bonus = compute_signal_bonus(
+                spec,
+                entry.sample_count,
+                entry.inviting_count,
+                min_samples=min_samples,
+            )
+            profile.join_scores[signal] = entry
 
     def _batch(self, group_id: str) -> list[StyleSample]:
         """从窗口里等距抽样：既覆盖整段时间，又不让某一个人的连发占满预算。
@@ -984,13 +1289,14 @@ class StyleLearner:
         bucket = self._samples.get(group_id)
         if not bucket:
             return []
+        cfg = self._cfg_for(group_id)
         items = list(bucket)
-        limit = max(5, int(self._cfg.sample_messages))
+        limit = max(5, int(cfg.sample_messages))
         if len(items) > limit:
             step = len(items) / float(limit)
             items = [items[min(len(items) - 1, int(index * step))] for index in range(limit)]
 
-        budget = max(500, int(self._cfg.budget_chars))
+        budget = max(500, int(cfg.budget_chars))
         kept: list[StyleSample] = []
         total = 0
         for sample in reversed(items):  # 从最新往回装，超预算就丢最旧的
@@ -1003,14 +1309,19 @@ class StyleLearner:
 
 
 __all__ = [
+    "JOIN_SIGNAL_SPECS",
+    "JoinSignalScore",
+    "JoinSignalSpec",
     "StyleLearner",
     "StyleProfile",
     "StyleSample",
     "StyleStore",
     "blend_surface",
+    "compute_signal_bonus",
     "level_for",
     "merge_weights",
     "normalize_trait",
+    "parse_distill_result",
     "parse_traits",
     "render_block",
     "surface_stats",

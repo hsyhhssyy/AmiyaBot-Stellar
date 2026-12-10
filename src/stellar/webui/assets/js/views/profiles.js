@@ -1,15 +1,15 @@
 /* ==========================================================================
-   模型配置：默认模型 + 多套配置 + 群绑定（有序兜底链）。
-   默认模型走 /api/save 的 llm.* 字段；配置与绑定整段重写 profiles。
+   模型配置：只配置「模型预设」与「角色配置预设」，不碰业务配置。
+   模型预设 = 一组模型参数；角色配置预设 = 一套模型组合（每个角色选一个预设）。
+   群怎么用这套组合，在「群聊管理」页。
    密钥不回显：留空 = 保持原值，点「清除」才写空。
    ========================================================================== */
 
 (() => {
   "use strict";
 
-  const { ref, reactive, computed, onMounted, watch } = Vue;
+  const { ref, reactive, computed, onMounted } = Vue;
   const S = window.Stellar;
-  const store = S.store;
 
   const PROVIDERS = [
     { label: "DeepSeek", value: "deepseek" },
@@ -18,6 +18,11 @@
     { label: "OpenAI", value: "openai" },
     { label: "AstraFlow Gemini", value: "astraflow_gemini" },
   ];
+
+  function providerLabel(value) {
+    const hit = PROVIDERS.find((item) => item.value === value);
+    return hit ? hit.label : value || "—";
+  }
 
   function probeDetail(data) {
     if (!data) return "";
@@ -31,9 +36,10 @@
     return [data.message, data.hint].filter(Boolean).join(" · ") || "连接失败";
   }
 
+  // 弹窗里的单个字段：kind 决定控件，与系统配置页同一套形状
   const StProfileField = {
     name: "StProfileField",
-    props: { field: { type: Object, required: true }, llm: { type: Object, required: true }, base: { type: Object, default: null } },
+    props: { field: { type: Object, required: true }, llm: { type: Object, required: true } },
     setup(props) {
       const value = computed(() => props.llm[props.field.key]);
       const set = (next) => {
@@ -42,11 +48,10 @@
       const mono = computed(() => (props.field.mono ? { fontFamily: "var(--mono)" } : {}));
       const options = computed(() => {
         if (props.field.key === "provider") return PROVIDERS;
-        const list = (props.field.options || []).map((item, index) => ({
+        return (props.field.options || []).map((item, index) => ({
           value: item,
           label: item === "" ? "默认" : (props.field.option_labels || [])[index] || item,
         }));
-        return list;
       });
       const number = computed(() => {
         const raw = value.value;
@@ -61,10 +66,10 @@
         const dot = text.indexOf(".");
         return dot < 0 ? 0 : text.length - dot - 1;
       });
-      return { value, set, mono, options, number, precision, store };
+      return { value, set, mono, options, number, precision };
     },
     template: `
-      <n-form-item :label="field.label" :show-feedback="!field.help" :feedback="field.help">
+      <n-form-item :label="field.label" :show-feedback="Boolean(field.help)" :feedback="field.help || undefined">
         <n-switch v-if="field.kind === 'bool'" :value="Boolean(value)" @update:value="set" />
         <n-input-number
           v-else-if="field.kind === 'int' || field.kind === 'float'"
@@ -75,7 +80,7 @@
           :precision="precision"
           :show-button="false"
           style="width: 100%"
-          @update:value="(v) => { if (v !== null || field.key.startsWith('billing_')) set(v); }"
+          @update:value="(v) => { if (v !== null) set(v); }"
         />
         <n-select
           v-else-if="field.kind === 'select'"
@@ -96,6 +101,40 @@
     `,
   };
 
+  const BLANK_LLM = {
+    provider: "deepseek",
+    model: "",
+    base_url: "",
+    vision_model: "",
+    temperature: 0.3,
+    max_tokens: 0,
+    thinking: "",
+    reasoning_effort: "",
+    timeout_s: 60,
+    max_retries: 2,
+    proxy_enabled: false,
+    proxy: "",
+    cache: false,
+    cache_ttl_s: 3600,
+    billing_cache_hit: null,
+    billing_cache_miss: null,
+    billing_output: null,
+    billing_offpeak_cache_hit: null,
+    billing_offpeak_cache_miss: null,
+    billing_offpeak_output: null,
+    billing_peak_hours: "",
+    billing_peak_days: "",
+  };
+
+  function llmDraft(item) {
+    const draft = { ...BLANK_LLM };
+    for (const key of Object.keys(BLANK_LLM)) {
+      const value = item?.[key];
+      if (value !== undefined && value !== null) draft[key] = value;
+    }
+    return draft;
+  }
+
   const StProfilesView = {
     name: "StProfilesView",
     components: { StProfileField },
@@ -103,27 +142,33 @@
       const view = ref(null);
       const loading = ref(true);
       const error = ref("");
-      const tab = ref("models");
       const saving = ref(false);
       const testResults = reactive({});
 
-      const editing = reactive({
+      const modelModal = reactive({
         open: false,
+        // true = 编辑默认模型（llm 段），保存写 llm.* 而不是模型预设
         isBase: false,
         id: "",
         name: "",
-        llm: {},
+        llm: { ...BLANK_LLM },
         apiKey: "",
         clearKey: false,
         note: "",
         noteType: "",
         busy: false,
+        billingOpen: false,
       });
 
-      const manualGroup = ref("");
-      const newBindingGroup = ref("");
-      const newBindingProfile = ref("");
-      const bindingBusy = ref(false);
+      const presetModal = reactive({
+        open: false,
+        id: "",
+        name: "",
+        roles: {},
+        note: "",
+        noteType: "",
+        busy: false,
+      });
 
       async function load() {
         loading.value = true;
@@ -135,7 +180,7 @@
           }
           view.value = data;
           error.value = "";
-          S.needGroupNames([...(data.bindings || []).map((item) => item.group), ...(data.style_groups || []).map((item) => item.id)]);
+          S.needGroupNames((data.bindings || []).map((item) => item.group));
         } catch (err) {
           error.value = String(err);
         } finally {
@@ -145,294 +190,64 @@
 
       onMounted(load);
 
-      // ---------------------------------------------------------- 展示
+      // ---------------------------------------------------------------- 展示
 
-      const profiles = computed(() => view.value?.profiles || []);
-      const bindings = computed(() => view.value?.bindings || []);
+      const models = computed(() => view.value?.models || []);
+      // 默认模型（llm 段）：所有路由的最后一道网
       const base = computed(() => view.value?.base || {});
-      // api_key 不走通用字段：它有自己的「留空不改 / 清除」语义
+      const presets = computed(() => view.value?.role_presets || []);
+      const bindings = computed(() => view.value?.bindings || []);
+      const activeId = computed(() => view.value?.active || "");
+      const activeName = computed(() => presetName(activeId.value));
+      const roleLabels = computed(() => view.value?.role_labels || []);
+      // api_key 有自己的「留空不改 / 清除」语义，不走通用字段
       const fields = computed(() => (view.value?.fields || []).filter((item) => item.key !== "api_key"));
-      const defaultId = computed(() => view.value?.default || "");
 
-      const defaultName = computed(() => {
-        const hit = profiles.value.find((item) => item.id === defaultId.value);
-        return hit ? hit.name || hit.id : "顶层默认模型";
-      });
-
-      const kpis = computed(() => [
-        { label: "配置套数", value: String(profiles.value.length + 1), sub: "含默认模型" },
-        { label: "默认", value: defaultName.value, sub: defaultId.value ? "未绑定群用它" : "顶层 llm 段" },
-        { label: "绑定群", value: String(bindings.value.length), sub: "按兜底链使用" },
-      ]);
-
-      function profileName(id) {
+      function modelName(id) {
         if (!id) return "默认模型";
-        const hit = profiles.value.find((item) => item.id === id);
+        const hit = models.value.find((item) => item.id === id);
         return hit ? hit.name || hit.id : id;
       }
 
-      const boundGroups = computed(() => (item) => {
-        const ids = item.bound || [];
-        if (!ids.length) return "没有群使用";
-        return ids.map((id) => S.groupLabel(id)).join("、");
-      });
-
-      const styleGroupOptions = computed(() => {
-        const taken = new Set(bindings.value.map((item) => item.group));
-        return (view.value?.style_groups || [])
-          .filter((item) => !taken.has(item.id))
-          .map((item) => ({
-            value: item.id,
-            label: [S.groupLabel(item.id), item.level_text, item.messages ? `${item.messages} 条` : ""].filter(Boolean).join(" · "),
-          }));
-      });
-
-      const canAddBinding = computed(() => Boolean(newBindingGroup.value && newBindingProfile.value && profiles.value.length));
-
-      // ---------------------------------------------------------- 编辑
-
-      function openBase() {
-        editing.isBase = true;
-        editing.id = "";
-        editing.name = "";
-        editing.llm = {
-          provider: base.value.provider || "deepseek",
-          model: base.value.model || "",
-          base_url: base.value.base_url || "",
-          vision_model: base.value.vision_model || "",
-          temperature: base.value.temperature ?? 0.3,
-          max_tokens: base.value.max_tokens ?? 0,
-          thinking: base.value.thinking || "",
-          reasoning_effort: base.value.reasoning_effort || "",
-          timeout_s: base.value.timeout_s ?? 60,
-          max_retries: base.value.max_retries ?? 2,
-          proxy_enabled: Boolean(base.value.proxy_enabled),
-          proxy: base.value.proxy || "",
-          billing_cache_hit: base.value.billing_cache_hit ?? null,
-          billing_cache_miss: base.value.billing_cache_miss ?? null,
-          billing_output: base.value.billing_output ?? null,
-          billing_offpeak_cache_hit: base.value.billing_offpeak_cache_hit ?? null,
-          billing_offpeak_cache_miss: base.value.billing_offpeak_cache_miss ?? null,
-          billing_offpeak_output: base.value.billing_offpeak_output ?? null,
-          billing_peak_hours: base.value.billing_peak_hours ?? "",
-          billing_peak_days: base.value.billing_peak_days ?? "",
-        };
-        editing.apiKey = "";
-        editing.clearKey = false;
-        editing.note = "";
-        editing.noteType = "";
-        editing.open = true;
+      function presetName(id) {
+        if (!id) return "默认模型";
+        const hit = presets.value.find((item) => item.id === id);
+        return hit ? hit.name || hit.id : id;
       }
 
-      function openProfile(item) {
-        editing.isBase = false;
-        editing.id = item.id;
-        editing.name = item.name || item.id;
-        editing.llm = {
-          provider: item.provider || "deepseek",
-          model: item.model || "",
-          base_url: item.base_url || "",
-          vision_model: item.vision_model || "",
-          temperature: item.temperature ?? 0.3,
-          max_tokens: item.max_tokens ?? 0,
-          thinking: item.thinking || "",
-          reasoning_effort: item.reasoning_effort || "",
-          timeout_s: item.timeout_s ?? 60,
-          max_retries: item.max_retries ?? 2,
-          proxy_enabled: Boolean(item.proxy_enabled),
-          proxy: item.proxy || "",
-          billing_cache_hit: item.billing_cache_hit ?? null,
-          billing_cache_miss: item.billing_cache_miss ?? null,
-          billing_output: item.billing_output ?? null,
-          billing_offpeak_cache_hit: item.billing_offpeak_cache_hit ?? null,
-          billing_offpeak_cache_miss: item.billing_offpeak_cache_miss ?? null,
-          billing_offpeak_output: item.billing_offpeak_output ?? null,
-          billing_peak_hours: item.billing_peak_hours ?? "",
-          billing_peak_days: item.billing_peak_days ?? "",
-        };
-        editing.apiKey = "";
-        editing.clearKey = false;
-        editing.note = "";
-        editing.noteType = "";
-        editing.open = true;
+      function roleLabel(id) {
+        const hit = roleLabels.value.find((item) => item.id === id);
+        return hit ? hit.label : id;
       }
 
-      function openNew() {
-        editing.isBase = false;
-        editing.id = "";
-        editing.name = "";
-        editing.llm = {
-          provider: "deepseek",
-          model: "",
-          base_url: "",
-          vision_model: "",
-          temperature: 0.3,
-          max_tokens: 0,
-          thinking: "",
-          reasoning_effort: "",
-          timeout_s: 60,
-          max_retries: 2,
-          proxy_enabled: false,
-          proxy: "",
-          billing_cache_hit: null,
-          billing_cache_miss: null,
-          billing_output: null,
-          billing_offpeak_cache_hit: null,
-          billing_offpeak_cache_miss: null,
-          billing_offpeak_output: null,
-          billing_peak_hours: "",
-          billing_peak_days: "",
-        };
-        editing.apiKey = "";
-        editing.clearKey = false;
-        editing.note = "";
-        editing.noteType = "";
-        editing.open = true;
+      function presetGroups(id) {
+        const hit = presets.value.find((item) => item.id === id);
+        return (hit?.groups || []).length;
       }
 
-      const editingMask = computed(() => {
-        if (editing.isBase) return base.value.api_key || {};
-        const hit = profiles.value.find((item) => item.id === editing.id);
-        return hit?.api_key || {};
-      });
+      const modelOptions = computed(() => [
+        { value: "", label: "不指定（沿用上一层 / 默认模型）" },
+        ...models.value.map((item) => ({ value: item.id, label: item.name || item.id })),
+      ]);
 
-      function payloadLlm() {
-        const llm = { ...editing.llm };
-        if (editing.clearKey) llm.api_key = "";
-        else if (editing.apiKey.trim()) llm.api_key = editing.apiKey.trim();
-        return llm;
-      }
+      // ---------------------------------------------------------------- 保存
 
-      async function saveEditing() {
-        if (editing.busy) return;
-        editing.busy = true;
-        editing.note = "";
-        try {
-          if (editing.isBase) {
-            const values = {};
-            for (const [key, value] of Object.entries(payloadLlm())) values[`llm.${key}`] = value;
-            const { status, data } = await S.request("/api/save", {
-              method: "POST",
-              body: JSON.stringify({ values, servers: null, force: false }),
-            });
-            if (status === 401) return;
-            if (!data.ok) {
-              editing.note = ((data.issues || [])[0]?.message) || data.message || "保存失败";
-              editing.noteType = "err";
-              return;
-            }
-            editing.open = false;
-            const pendingIssues = (data.issues || []).length;
-            if (data.changed && pendingIssues) {
-              S.toast("默认模型已写入 config.yaml", "warning", `还有 ${pendingIssues} 项配置待修正`);
-            } else {
-              S.toast(data.changed ? "默认模型已写入 config.yaml" : "没有需要写入的改动", data.changed ? "success" : "info");
-            }
-            await load();
-            await S.bootstrap();
-            return;
-          }
-
-          const list = profiles.value.map((item) => {
-            const llm = {
-              provider: item.provider,
-              model: item.model || "",
-              base_url: item.base_url || "",
-              vision_model: item.vision_model || "",
-              temperature: Number(item.temperature ?? 0.3),
-              max_tokens: Number(item.max_tokens ?? 0),
-              thinking: item.thinking || "",
-              reasoning_effort: item.reasoning_effort || "",
-              timeout_s: Number(item.timeout_s ?? 60),
-              max_retries: Number(item.max_retries ?? 2),
-              proxy_enabled: Boolean(item.proxy_enabled),
-              proxy: item.proxy || "",
-            };
-            return { id: item.id, name: item.name || item.id, llm };
-          });
-          const target = { id: editing.id, name: editing.name.trim() || editing.id, llm: payloadLlm() };
-          const index = list.findIndex((item) => item.id === editing.id);
-          if (index >= 0) list[index] = { ...list[index], ...target, llm: { ...list[index].llm, ...target.llm } };
-          else list.push(target);
-
-          const { status, data } = await S.request("/api/profiles/save", {
-            method: "POST",
-            body: JSON.stringify({
-              default: view.value.default || "",
-              profiles: list,
-              bindings: bindings.value.map((item) => ({ group: item.group, profiles: [...(item.profiles || [])] })),
-            }),
-          });
-          if (status === 401) return;
-          if (!data.ok) {
-            editing.note = ((data.issues || [])[0]?.message) || data.message || "保存失败";
-            editing.noteType = "err";
-            return;
-          }
-          editing.open = false;
-          if (data.changed) {
-            S.toast("模型配置已写入 config.yaml", "success", data.backup ? "备份在 config.yaml.bak" : "");
-          } else {
-            S.toast("没有需要写入的改动", "info");
-          }
-          view.value = data.view;
-          await S.bootstrap();
-        } catch (err) {
-          editing.note = String(err);
-          editing.noteType = "err";
-        } finally {
-          editing.busy = false;
-        }
-      }
-
-      async function testEditing() {
-        editing.busy = true;
-        editing.note = "正在发起一次最小补全…";
-        editing.noteType = "";
-        try {
-          const { status, data } = await S.request("/api/profiles/test", {
-            method: "POST",
-            body: JSON.stringify({ id: editing.isBase ? "" : editing.id, llm: payloadLlm() }),
-          });
-          if (status === 401) return;
-          editing.note = probeDetail(data);
-          editing.noteType = data.ok ? "ok" : "err";
-        } catch (err) {
-          editing.note = String(err);
-          editing.noteType = "err";
-        } finally {
-          editing.busy = false;
-        }
-      }
-
-      async function testSaved(item, isBase) {
-        const key = isBase ? "base" : item.id;
-        testResults[key] = "测试中…";
-        try {
-          const { data } = await S.request("/api/profiles/test", {
-            method: "POST",
-            body: JSON.stringify({ id: isBase ? "" : item.id, llm: {} }),
-          });
-          testResults[key] = probeDetail(data);
-        } catch (err) {
-          testResults[key] = String(err);
-        }
-      }
-
-      // ---------------------------------------------------------- 配置操作
-
-      async function saveProfiles(payload, successText) {
+      async function saveProfiles(patch, successText) {
         if (saving.value) return false;
         saving.value = true;
         try {
           const { status, data } = await S.request("/api/profiles/save", {
             method: "POST",
-            body: JSON.stringify(payload),
+            body: JSON.stringify(patch),
           });
           if (status === 401) return false;
           if (!data.ok) {
             const first = (data.issues || [])[0];
-            S.toast("模型配置没保存", "error", first ? `${first.path ? `${first.path}：` : ""}${first.message}` : data.message);
+            S.toast(
+              "模型配置没保存",
+              "error",
+              first ? `${first.path ? `${first.path}：` : ""}${first.message}` : data.message,
+            );
             return false;
           }
           view.value = data.view;
@@ -447,16 +262,9 @@
         }
       }
 
-      function fullPayload(nextProfiles, nextBindings, nextDefault) {
-        return {
-          default: nextDefault !== undefined ? nextDefault : (view.value.default || ""),
-          profiles: nextProfiles,
-          bindings: nextBindings,
-        };
-      }
-
-      function currentProfiles() {
-        return profiles.value.map((item) => ({
+      // 提交整段模型预设时只带界面管得住的字段；手写的高级字段由后端按 id 合并保留
+      function modelsPayload(extra) {
+        const list = models.value.map((item) => ({
           id: item.id,
           name: item.name || item.id,
           llm: {
@@ -472,350 +280,505 @@
             max_retries: Number(item.max_retries ?? 2),
             proxy_enabled: Boolean(item.proxy_enabled),
             proxy: item.proxy || "",
+            cache: Boolean(item.cache),
+            cache_ttl_s: Number(item.cache_ttl_s ?? 3600),
+            billing_cache_hit: item.billing_cache_hit ?? null,
+            billing_cache_miss: item.billing_cache_miss ?? null,
+            billing_output: item.billing_output ?? null,
+            billing_offpeak_cache_hit: item.billing_offpeak_cache_hit ?? null,
+            billing_offpeak_cache_miss: item.billing_offpeak_cache_miss ?? null,
+            billing_offpeak_output: item.billing_offpeak_output ?? null,
+            billing_peak_hours: item.billing_peak_hours ?? "",
+            billing_peak_days: item.billing_peak_days ?? "",
           },
         }));
+        if (extra) list.push(extra);
+        return list;
       }
 
-      function currentBindings() {
-        return bindings.value.map((item) => ({ group: item.group, profiles: [...(item.profiles || [])] }));
+      function presetsPayload(extra) {
+        const list = presets.value.map((item) => ({
+          id: item.id,
+          name: item.name || item.id,
+          roles: { ...item.roles },
+        }));
+        if (extra) {
+          const index = list.findIndex((item) => item.id === extra.id);
+          if (index >= 0) list[index] = extra;
+          else list.push(extra);
+        }
+        return list;
       }
 
-      async function setDefault(item) {
-        await saveProfiles(
-          { default: item.id },
-          `默认模型已改为 ${item.name || item.id}`,
-        );
+      // ---------------------------------------------------------------- 模型预设
+
+      function openBase() {
+        modelModal.open = true;
+        modelModal.isBase = true;
+        modelModal.id = "";
+        modelModal.name = "";
+        modelModal.llm = llmDraft(base.value);
+        modelModal.apiKey = "";
+        modelModal.clearKey = false;
+        modelModal.note = "";
+        modelModal.noteType = "";
+        modelModal.billingOpen = false;
       }
 
-      async function removeProfile(item) {
-        const list = currentProfiles().filter((entry) => entry.id !== item.id);
-        const nextBindings = currentBindings()
-          .map((binding) => ({ ...binding, profiles: binding.profiles.filter((id) => id !== item.id) }))
-          .filter((binding) => binding.profiles.length);
-        const nextDefault = defaultId.value === item.id ? "" : defaultId.value;
-        const ok = await saveProfiles(fullPayload(list, nextBindings, nextDefault), `已删除 ${item.name || item.id}`);
-        if (ok) S.toast("已从所有兜底链里移除这套配置", "info");
+      const editingTitle = computed(() => {
+        if (modelModal.isBase) return "编辑默认模型配置";
+        return modelModal.id ? "编辑模型预设" : "新建模型预设";
+      });
+
+      function openNewModel() {
+        modelModal.open = true;
+        modelModal.isBase = false;
+        modelModal.id = "";
+        modelModal.name = "";
+        modelModal.llm = { ...BLANK_LLM };
+        modelModal.apiKey = "";
+        modelModal.clearKey = false;
+        modelModal.note = "";
+        modelModal.noteType = "";
+        modelModal.billingOpen = false;
       }
 
-      // ---------------------------------------------------------- 绑定操作
+      function openModel(item) {
+        modelModal.open = true;
+        modelModal.isBase = false;
+        modelModal.id = item.id;
+        modelModal.name = item.name || item.id;
+        modelModal.llm = llmDraft(item);
+        modelModal.apiKey = "";
+        modelModal.clearKey = false;
+        modelModal.note = "";
+        modelModal.noteType = "";
+        modelModal.billingOpen = false;
+      }
 
-      async function addBinding() {
-        if (!canAddBinding.value) return;
-        bindingBusy.value = true;
-        const next = currentBindings();
-        next.push({ group: newBindingGroup.value, profiles: [newBindingProfile.value] });
-        const ok = await saveProfiles(fullPayload(currentProfiles(), next));
-        bindingBusy.value = false;
-        if (ok) {
-          newBindingGroup.value = "";
-          newBindingProfile.value = "";
+      const editingMask = computed(() => {
+        if (modelModal.isBase) return base.value.api_key || {};
+        if (!modelModal.id) return {};
+        const hit = models.value.find((item) => item.id === modelModal.id);
+        return hit?.api_key || {};
+      });
+
+      function draftLlm() {
+        const llm = { ...modelModal.llm };
+        if (modelModal.clearKey) llm.api_key = "";
+        else if (modelModal.apiKey.trim()) llm.api_key = modelModal.apiKey.trim();
+        return llm;
+      }
+
+      async function saveBase() {
+        // 默认模型就是 llm 段，走 /api/save 那套逐字段写入
+        const values = {};
+        for (const [key, value] of Object.entries(draftLlm())) values[`llm.${key}`] = value;
+        const { status, data } = await S.request("/api/save", {
+          method: "POST",
+          body: JSON.stringify({ values, servers: null, force: false }),
+        });
+        if (status === 401) return false;
+        if (!data.ok) {
+          const first = (data.issues || [])[0];
+          modelModal.note = first ? `${first.path ? `${first.path}：` : ""}${first.message}` : data.message || "保存失败";
+          modelModal.noteType = "err";
+          return false;
+        }
+        const pendingIssues = (data.issues || []).length;
+        if (data.changed && pendingIssues) {
+          S.toast("默认模型配置已更新", "warning", `还有 ${pendingIssues} 项配置待修正`);
+        } else {
+          S.toast(data.changed ? "默认模型配置已更新" : "没有需要写入的改动", data.changed ? "success" : "info");
+        }
+        return true;
+      }
+
+      async function saveModel() {
+        if (modelModal.busy) return;
+        modelModal.busy = true;
+        modelModal.note = "";
+        try {
+          let ok = false;
+          if (modelModal.isBase) {
+            ok = await saveBase();
+          } else {
+            const entry = {
+              id: modelModal.id,
+              name: modelModal.name.trim() || modelModal.id,
+              llm: draftLlm(),
+            };
+            ok = await saveProfiles(
+              { models: modelsPayload(entry) },
+              modelModal.id ? "模型预设已更新" : "模型预设已添加",
+            );
+          }
+          if (ok) {
+            modelModal.open = false;
+            await load();
+            await S.bootstrap();
+          }
+        } finally {
+          modelModal.busy = false;
         }
       }
 
-      async function addManualBinding() {
-        const group = manualGroup.value.trim();
-        if (!group || !newBindingProfile.value) return;
-        if (bindings.value.some((item) => item.group === group)) {
-          S.toast("这个群已经绑定了", "warning");
+      async function testDraft() {
+        modelModal.busy = true;
+        modelModal.note = "正在发起一次最小补全…";
+        modelModal.noteType = "";
+        try {
+          const { status, data } = await S.request("/api/profiles/test", {
+            method: "POST",
+            body: JSON.stringify({ id: modelModal.isBase ? "" : modelModal.id, llm: draftLlm() }),
+          });
+          if (status === 401) return;
+          modelModal.note = probeDetail(data);
+          modelModal.noteType = data.ok ? "ok" : "err";
+        } catch (err) {
+          modelModal.note = String(err);
+          modelModal.noteType = "err";
+        } finally {
+          modelModal.busy = false;
+        }
+      }
+
+      async function testBase() {
+        testResults[""] = "测试中…";
+        try {
+          const { data } = await S.request("/api/profiles/test", {
+            method: "POST",
+            body: JSON.stringify({ id: "", llm: {} }),
+          });
+          testResults[""] = probeDetail(data);
+        } catch (err) {
+          testResults[""] = String(err);
+        }
+      }
+
+      async function testSaved(item) {
+        testResults[item.id] = "测试中…";
+        try {
+          const { data } = await S.request("/api/profiles/test", {
+            method: "POST",
+            body: JSON.stringify({ id: item.id, llm: {} }),
+          });
+          testResults[item.id] = probeDetail(data);
+        } catch (err) {
+          testResults[item.id] = String(err);
+        }
+      }
+
+      async function removeModel(item) {
+        if ((item.used_by || []).length) {
+          const names = item.used_by.map((entry) => `${entry.name} · ${roleLabel(entry.role)}`).join("、");
+          S.toast("这套模型还在被使用", "warning", `先从这些组合里换掉它：${names}`);
           return;
         }
-        bindingBusy.value = true;
-        const next = currentBindings();
-        next.push({ group, profiles: [newBindingProfile.value] });
-        const ok = await saveProfiles(fullPayload(currentProfiles(), next));
-        bindingBusy.value = false;
-        if (ok) manualGroup.value = "";
+        await saveProfiles({ models: modelsPayload().filter((entry) => entry.id !== item.id) }, `已删除 ${modelName(item.id)}`);
       }
 
-      async function removeBinding(binding) {
-        const next = currentBindings().filter((item) => item.group !== binding.group);
-        await saveProfiles(fullPayload(currentProfiles(), next), "已解绑");
+      // ---------------------------------------------------------------- 角色组合
+
+      function openNewPreset() {
+        presetModal.open = true;
+        presetModal.id = "";
+        presetModal.name = "";
+        presetModal.roles = Object.fromEntries(roleLabels.value.map((role) => [role.id, ""]));
+        presetModal.note = "";
+        presetModal.noteType = "";
       }
 
-      async function moveChain(binding, index, delta) {
-        const next = currentBindings();
-        const target = next.find((item) => item.group === binding.group);
-        if (!target) return;
-        const to = index + delta;
-        if (to < 0 || to >= target.profiles.length) return;
-        const [item] = target.profiles.splice(index, 1);
-        target.profiles.splice(to, 0, item);
-        await saveProfiles(fullPayload(currentProfiles(), next));
+      function openPreset(item) {
+        presetModal.open = true;
+        presetModal.id = item.id;
+        presetModal.name = item.name || item.id;
+        presetModal.roles = Object.fromEntries(roleLabels.value.map((role) => [role.id, item.roles?.[role.id] || ""]));
+        presetModal.note = "";
+        presetModal.noteType = "";
       }
 
-      async function removeChainSlot(binding, index) {
-        const next = currentBindings();
-        const target = next.find((item) => item.group === binding.group);
-        if (!target) return;
-        target.profiles.splice(index, 1);
-        const filtered = next.filter((item) => item.profiles.length);
-        await saveProfiles(fullPayload(currentProfiles(), filtered), "已移除这一档");
+      function copyPreset(item) {
+        presetModal.open = true;
+        presetModal.id = "";
+        presetModal.name = `${item.name || item.id} 副本`;
+        presetModal.roles = Object.fromEntries(roleLabels.value.map((role) => [role.id, item.roles?.[role.id] || ""]));
+        presetModal.note = "";
+        presetModal.noteType = "";
       }
 
-      async function addChainSlot(binding, profileId) {
-        if (!profileId) return;
-        const next = currentBindings();
-        const target = next.find((item) => item.group === binding.group);
-        if (!target || target.profiles.includes(profileId)) return;
-        target.profiles.push(profileId);
-        await saveProfiles(fullPayload(currentProfiles(), next));
-      }
-
-      function spareProfiles(binding) {
-        const taken = new Set(binding.profiles || []);
-        return profiles.value.filter((item) => !taken.has(item.id)).map((item) => ({ value: item.id, label: item.name || item.id }));
-      }
-
-      function chainPicker(binding) {
-        return {
-          value: null,
-          options: spareProfiles(binding),
-        };
-      }
-
-      watch(profiles, (list) => {
-        if (!newBindingProfile.value && list.length) newBindingProfile.value = list[0].id;
-        if (newBindingProfile.value && !list.some((item) => item.id === newBindingProfile.value)) {
-          newBindingProfile.value = list[0]?.id || "";
+      async function savePreset() {
+        if (presetModal.busy) return;
+        presetModal.busy = true;
+        presetModal.note = "";
+        try {
+          const entry = {
+            id: presetModal.id,
+            name: presetModal.name.trim(),
+            roles: { ...presetModal.roles },
+          };
+          const ok = await saveProfiles(
+            { role_presets: presetsPayload(entry) },
+            presetModal.id ? "角色组合已更新" : "角色组合已添加",
+          );
+          if (ok) presetModal.open = false;
+        } finally {
+          presetModal.busy = false;
         }
-      }, { immediate: true });
+      }
+
+      async function activatePreset(item) {
+        if (item.id === activeId.value) return;
+        await saveProfiles({ active: item.id }, `默认组合已改为 ${presetName(item.id)}`);
+      }
+
+      async function removePreset(item) {
+        const nextPresets = presetsPayload().filter((entry) => entry.id !== item.id);
+        // 用到这套组合的群一并解绑：留着一条没有组合的绑定只会让保存校验失败
+        const nextBindings = bindings.value
+          .filter((binding) => binding.preset !== item.id)
+          .map((binding) => ({ group: binding.group, preset: binding.preset }));
+        const patch = { role_presets: nextPresets, bindings: nextBindings };
+        if (activeId.value === item.id) patch.active = "";
+        await saveProfiles(patch, `已删除组合 ${presetName(item.id)}`);
+      }
 
       return {
-        view, loading, error, tab, saving, testResults, editing, editingMask,
-        profiles, bindings, base, fields, defaultId, defaultName, kpis,
-        profileName, boundGroups, styleGroupOptions, canAddBinding,
-        newBindingGroup, newBindingProfile, manualGroup, bindingBusy,
-        openBase, openNew, openProfile, saveEditing, testEditing, testSaved,
-        setDefault, removeProfile,
-        addBinding, addManualBinding, removeBinding, moveChain, removeChainSlot, addChainSlot, spareProfiles, chainPicker,
-        load, groupLabel: S.groupLabel, S,
+        view, loading, error, saving, testResults,
+        models, presets, bindings, activeId, activeName, roleLabels, fields, base,
+        testBase,
+        modelName, presetName, roleLabel, presetGroups, modelOptions, providerLabel,
+        modelModal, presetModal, editingMask, editingTitle,
+        openBase,
+        openNewModel, openModel, saveModel, testDraft, testSaved, removeModel,
+        openNewPreset, openPreset, copyPreset, savePreset, activatePreset, removePreset,
+        load, groupLabel: S.groupLabel,
       };
     },
     template: `
-      <div class="stack">
-        <div class="page-head">
-          <div>
-            <p style="margin: 0">
-              默认模型 {{ defaultName }} · {{ profiles.length }} 套自定义配置 · {{ bindings.length }} 个群按兜底链使用
-            </p>
-          </div>
-          <div class="page-head-actions">
-            <n-button quaternary size="small" :loading="loading" @click="load">刷新</n-button>
-            <n-button type="primary" size="small" @click="openNew">新建模型配置</n-button>
-          </div>
-        </div>
-
+      <div class="stack view-scroll">
         <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 
-        <div class="kpi-grid">
-          <div v-for="item in kpis" :key="item.label" class="kpi-card">
-            <div class="kpi-label">{{ item.label }}</div>
-            <div class="kpi-value">{{ item.value }}</div>
-            <div class="kpi-sub">{{ item.sub }}</div>
+        <n-card size="small" class="profile-anchor">
+          <template #header>
+            <div class="row">
+              <span>默认模型配置</span>
+              <n-tag size="tiny" :bordered="false" type="info">兜底默认</n-tag>
+            </div>
+          </template>
+          <template #header-extra>
+            <n-button quaternary size="tiny" :loading="loading" @click="load">刷新</n-button>
+          </template>
+          <div class="profile-grid">
+            <div><span class="muted">模型</span><div class="mono">{{ base.model || '—' }}</div></div>
+            <div><span class="muted">提供商</span><div>{{ providerLabel(base.provider) }}</div></div>
+            <div><span class="muted">端点</span><div class="mono truncate" :title="base.base_url">{{ base.base_url || '官方端点' }}</div></div>
+            <div>
+              <span class="muted">密钥</span>
+              <div>
+                <n-tag v-if="base.api_key && base.api_key.set" size="tiny" :bordered="false">已设置 · {{ base.api_key.hint }}</n-tag>
+                <n-tag v-else size="tiny" type="info" :bordered="false">未设置</n-tag>
+              </div>
+            </div>
           </div>
-        </div>
+          <div v-if="testResults['']" class="probe-line mono">{{ testResults[''] }}</div>
+          <template #action>
+            <div class="row">
+              <n-button size="small" quaternary :loading="testResults[''] === '测试中…'" @click="testBase">测试连接</n-button>
+              <n-button size="small" @click="openBase">编辑</n-button>
+            </div>
+          </template>
+        </n-card>
 
-        <n-tabs v-model:value="tab" type="line">
-          <n-tab-pane name="models" tab="模型配置">
-            <n-card size="small" title="默认模型" style="margin-bottom: 12px">
+        <div class="stack" style="gap: 10px">
+          <st-section-title title="模型预设">
+            <n-button size="small" type="primary" @click="openNewModel">新建</n-button>
+          </st-section-title>
+
+          <div v-if="!models.length" class="empty-line">还没有模型预设。</div>
+          <div v-else class="profile-cards">
+            <n-card v-for="item in models" :key="item.id" size="small">
+              <template #header>
+                <div class="row">
+                  <span style="font-weight: 620">{{ item.name || item.id }}</span>
+                  <n-tag v-if="item.cache" size="tiny" type="info" :bordered="false">显式缓存</n-tag>
+                </div>
+              </template>
               <template #header-extra>
-                <n-tag size="tiny" :bordered="false">未绑定群使用 · 顶层 llm 段</n-tag>
+                <span class="muted mono" style="font-size: 11px">{{ item.id }}</span>
               </template>
               <div class="profile-grid">
-                <div><span class="muted">模型</span><div class="mono">{{ base.model || '—' }}</div></div>
-                <div><span class="muted">提供商</span><div>{{ base.provider || '—' }}</div></div>
-                <div><span class="muted">端点</span><div class="mono truncate" :title="base.base_url">{{ base.base_url || '官方端点' }}</div></div>
+                <div><span class="muted">模型</span><div class="mono">{{ item.model || '—' }}</div></div>
+                <div><span class="muted">提供商</span><div>{{ providerLabel(item.provider) }}</div></div>
+                <div><span class="muted">端点</span><div class="mono truncate" :title="item.base_url">{{ item.base_url || '官方端点' }}</div></div>
                 <div>
                   <span class="muted">密钥</span>
                   <div>
-                    <n-tag v-if="base.api_key && base.api_key.set" size="tiny" :bordered="false">已设置 · {{ base.api_key.hint }}</n-tag>
-                    <span v-else class="muted">未设置</span>
+                    <n-tag v-if="item.api_key && item.api_key.set" size="tiny" :bordered="false">已设置 · {{ item.api_key.hint }}</n-tag>
+                    <n-tag v-else size="tiny" type="info" :bordered="false">复用默认 key</n-tag>
                   </div>
                 </div>
               </div>
-              <div v-if="testResults.base" class="probe-line mono">{{ testResults.base }}</div>
+              <div v-if="testResults[item.id]" class="probe-line mono">{{ testResults[item.id] }}</div>
               <template #action>
-                <div class="row">
-                  <n-button size="small" quaternary :loading="testResults.base === '测试中…'" @click="testSaved({}, true)">测试连接</n-button>
-                  <n-button size="small" @click="openBase">编辑</n-button>
+                <div class="row row-wrap">
+                  <n-button size="small" quaternary :loading="testResults[item.id] === '测试中…'" @click="testSaved(item)">测试连接</n-button>
+                  <n-button size="small" @click="openModel(item)">编辑</n-button>
+                  <n-popconfirm @positive-click="removeModel(item)">
+                    <template #trigger>
+                      <n-button size="small" quaternary type="error">删除</n-button>
+                    </template>
+                    删除这套模型预设？还在被组合引用时不会删。
+                  </n-popconfirm>
                 </div>
               </template>
             </n-card>
+          </div>
+        </div>
 
-            <div v-if="!profiles.length" class="empty-line">
-              还没有自定义模型配置。新建一套可以给指定群换模型；未绑定的群继续用默认模型。
-            </div>
-            <div v-else class="profile-cards">
-              <n-card v-for="item in profiles" :key="item.id" size="small">
-                <template #header>
-                  <div class="row">
-                    <span style="font-weight: 620">{{ item.name || item.id }}</span>
-                    <n-tag v-if="item.id === defaultId" size="tiny" type="success" :bordered="false">默认</n-tag>
-                    <n-tag v-if="item.bound && item.bound.length" size="tiny" :bordered="false">
-                      {{ item.bound.length }} 群
-                    </n-tag>
-                  </div>
-                </template>
-                <template #header-extra>
-                  <span class="muted mono" style="font-size: 11px">{{ item.id }}</span>
-                </template>
-                <div class="profile-grid">
-                  <div><span class="muted">模型</span><div class="mono">{{ item.model || '—' }}</div></div>
-                  <div><span class="muted">提供商</span><div>{{ item.provider }}</div></div>
-                  <div><span class="muted">思考</span><div>{{ item.thinking || '服务端默认' }}{{ item.reasoning_effort ? ' · ' + item.reasoning_effort : '' }}</div></div>
-                  <div>
-                    <span class="muted">密钥</span>
-                    <div>
-                      <n-tag v-if="item.api_key && item.api_key.set" size="tiny" :bordered="false">已设置 · {{ item.api_key.hint }}</n-tag>
-                      <n-tag v-else size="tiny" type="info" :bordered="false">复用默认 key</n-tag>
-                    </div>
-                  </div>
-                </div>
-                <div class="muted" style="font-size: 11.5px; margin-top: 6px">使用它的群：{{ boundGroups(item) }}</div>
-                <div v-if="testResults[item.id]" class="probe-line mono">{{ testResults[item.id] }}</div>
-                <template #action>
-                  <div class="row row-wrap">
-                    <n-button size="small" quaternary :loading="testResults[item.id] === '测试中…'" @click="testSaved(item, false)">测试连接</n-button>
-                    <n-button size="small" quaternary :disabled="item.id === defaultId" @click="setDefault(item)">设为默认</n-button>
-                    <n-button size="small" @click="openProfile(item)">编辑</n-button>
-                    <n-popconfirm @positive-click="removeProfile(item)">
-                      <template #trigger>
-                        <n-button size="small" quaternary type="error">删除</n-button>
-                      </template>
-                      删除这套配置？它会从所有兜底链里移除，已经指向它的群改回默认模型。
-                    </n-popconfirm>
-                  </div>
-                </template>
-              </n-card>
-            </div>
-          </n-tab-pane>
+        <div class="stack" style="gap: 10px; margin-top: 6px">
+          <st-section-title title="角色配置预设">
+            <n-button size="small" type="primary" @click="openNewPreset">新建</n-button>
+          </st-section-title>
 
-          <n-tab-pane name="bindings" tab="群绑定">
-            <div v-if="!profiles.length" class="empty-line" style="margin-bottom: 12px">
-              先在「模型配置」里新建一套模型，才能给群绑定。
-            </div>
-
-            <n-card v-for="binding in bindings" :key="binding.group" size="small" class="binding-card">
+          <div v-if="!presets.length" class="empty-line">还没有角色组合。</div>
+          <div v-else class="profile-cards">
+            <n-card v-for="item in presets" :key="item.id" size="small">
               <template #header>
-                <div>
-                  <div style="font-weight: 620">{{ groupLabel(binding.group) }}</div>
-                  <div class="muted mono" style="font-size: 11px">{{ binding.group }}</div>
+                <div class="row">
+                  <span style="font-weight: 620">{{ item.name || item.id }}</span>
+                  <n-tag v-if="item.id === activeId" size="tiny" type="success" :bordered="false">默认</n-tag>
+                  <n-tag v-if="presetGroups(item.id)" size="tiny" :bordered="false">
+                    {{ presetGroups(item.id) }} 群
+                  </n-tag>
                 </div>
               </template>
               <template #header-extra>
-                <n-popconfirm @positive-click="removeBinding(binding)">
-                  <template #trigger><n-button size="tiny" quaternary type="error">解绑</n-button></template>
-                  解绑这个群？它会改回默认模型。
-                </n-popconfirm>
+                <span class="muted mono" style="font-size: 11px">{{ item.id }}</span>
               </template>
-
-              <div class="stack" style="gap: 6px">
-                <div v-for="(profileId, index) in binding.profiles" :key="profileId + index" class="chain-row">
-                  <span class="chain-index">{{ index + 1 }}</span>
-                  <span class="grow">{{ profileName(profileId) }}</span>
-                  <n-button size="tiny" quaternary :disabled="index === 0" @click="moveChain(binding, index, -1)">↑</n-button>
-                  <n-button size="tiny" quaternary :disabled="index === binding.profiles.length - 1" @click="moveChain(binding, index, 1)">↓</n-button>
-                  <n-button size="tiny" quaternary type="error" @click="removeChainSlot(binding, index)">✕</n-button>
-                </div>
-                <div v-if="spareProfiles(binding).length" class="row">
-                  <n-select
-                    :options="spareProfiles(binding)"
-                    placeholder="再加一档兜底"
-                    size="small"
-                    style="max-width: 260px"
-                    @update:value="(value) => addChainSlot(binding, value)"
-                  />
-                </div>
-                <div class="muted" style="font-size: 11.5px">
-                  被叫到时先试第 1 档，模型侧失败（鉴权、超时、5xx）自动换下一档，链尾固定补默认模型。
+              <div class="role-map-list">
+                <div v-for="role in roleLabels" :key="role.id" class="role-map-row">
+                  <span class="muted">{{ role.label }}</span>
+                  <span class="mono">{{ modelName(item.roles[role.id]) }}</span>
                 </div>
               </div>
+              <template #action>
+                <div class="row row-wrap">
+                  <n-button size="small" quaternary :disabled="item.id === activeId" @click="activatePreset(item)">设为默认</n-button>
+                  <n-button size="small" @click="openPreset(item)">编辑</n-button>
+                  <n-button size="small" quaternary @click="copyPreset(item)">复制</n-button>
+                  <n-popconfirm @positive-click="removePreset(item)">
+                    <template #trigger>
+                      <n-button size="small" quaternary type="error">删除</n-button>
+                    </template>
+                    删除这套组合？绑了它的群会一并解绑；它是默认组合时改回默认模型。
+                  </n-popconfirm>
+                </div>
+              </template>
             </n-card>
-
-            <n-card v-if="profiles.length" size="small" title="绑定一个群">
-              <div class="row row-wrap" style="align-items: flex-end; gap: 10px">
-                <div style="min-width: 240px; flex: 1">
-                  <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">群</div>
-                  <n-select
-                    v-model:value="newBindingGroup"
-                    :options="styleGroupOptions"
-                    :placeholder="styleGroupOptions.length ? '选择群' : '群风格还没有记录任何群'"
-                    :disabled="!styleGroupOptions.length"
-                    filterable
-                    size="small"
-                  />
-                </div>
-                <div style="min-width: 200px">
-                  <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">首选模型</div>
-                  <n-select
-                    v-model:value="newBindingProfile"
-                    :options="profiles.map((item) => ({ value: item.id, label: item.name || item.id }))"
-                    size="small"
-                  />
-                </div>
-                <n-button type="primary" size="small" :disabled="!canAddBinding" :loading="bindingBusy" @click="addBinding">添加</n-button>
-              </div>
-              <div class="muted" style="font-size: 11.5px; margin-top: 8px">
-                只列「群风格」已经记录过的群，避免手填错 openid。没有档案的群先在群里聊几句。
-              </div>
-              <div class="row" style="margin-top: 10px; gap: 8px">
-                <n-input v-model:value="manualGroup" size="small" placeholder="或手填群 openid" style="max-width: 300px" />
-                <n-button size="small" :disabled="!manualGroup.trim() || !newBindingProfile" @click="addManualBinding">按 openid 绑定</n-button>
-              </div>
-            </n-card>
-          </n-tab-pane>
-        </n-tabs>
+          </div>
+        </div>
 
         <n-modal
-          v-model:show="editing.open"
+          v-model:show="modelModal.open"
           preset="card"
-          :title="editing.isBase ? '编辑默认模型' : (editing.id ? '编辑模型配置' : '新建模型配置')"
+          :title="editingTitle"
           style="width: min(780px, 94vw)"
         >
           <n-form label-placement="top">
-            <n-form-item v-if="!editing.isBase" label="名称">
-              <n-input v-model:value="editing.name" placeholder="例如：便宜模型 / 群友专用" maxlength="40" />
+            <n-form-item v-if="!modelModal.isBase" label="名称">
+              <n-input v-model:value="modelModal.name" placeholder="例如：AstraFlow / 便宜模型" maxlength="40" />
             </n-form-item>
             <div class="field-grid">
-              <st-profile-field v-for="field in fields.filter(item => !item.key.startsWith('billing_'))" :key="field.key" :field="field" :llm="editing.llm" :base="base" />
+              <st-profile-field
+                v-for="field in fields.filter((item) => !item.key.startsWith('billing_'))"
+                :key="field.key"
+                :field="field"
+                :llm="modelModal.llm"
+              />
             </div>
-            <details style="margin-bottom: 12px">
-              <summary>高级设置 · 费用计价</summary>
-              <div class="field-grid">
-                <st-profile-field v-for="field in fields.filter(item => item.key.startsWith('billing_'))" :key="field.key" :field="field" :llm="editing.llm" :base="base" />
+            <div class="advanced-block" style="margin-top: 8px; margin-bottom: 12px">
+              <button
+                class="advanced-toggle"
+                type="button"
+                :aria-expanded="String(modelModal.billingOpen)"
+                @click="modelModal.billingOpen = !modelModal.billingOpen"
+              >
+                <span class="caret" :class="{ 'is-open': modelModal.billingOpen }">›</span>
+                费用计价
+              </button>
+              <div v-show="modelModal.billingOpen" class="field-grid">
+                <st-profile-field
+                  v-for="field in fields.filter((item) => item.key.startsWith('billing_'))"
+                  :key="field.key"
+                  :field="field"
+                  :llm="modelModal.llm"
+                />
               </div>
-            </details>
+            </div>
             <div class="stack" style="gap: 6px; margin-top: 4px">
               <div class="row">
                 <n-input
-                  v-model:value="editing.apiKey"
+                  v-model:value="modelModal.apiKey"
                   type="password"
                   show-password-on="click"
-                  :placeholder="editingMask.set ? '留空表示不修改' : '未设置'"
-                  :disabled="editing.clearKey"
+                  :placeholder="editingMask.set ? '留空表示不修改' : (modelModal.isBase ? '必填' : '未设置（复用顶层 key）')"
+                  :disabled="modelModal.clearKey"
                   style="flex: 1"
                 />
-                <n-button size="small" tertiary @click="editing.clearKey = !editing.clearKey; editing.apiKey = ''">
-                  {{ editing.clearKey ? '取消清除' : '清除' }}
+                <n-button
+                  v-if="!modelModal.isBase"
+                  size="small"
+                  tertiary
+                  @click="modelModal.clearKey = !modelModal.clearKey; modelModal.apiKey = ''"
+                >
+                  {{ modelModal.clearKey ? '取消清除' : '清除' }}
                 </n-button>
               </div>
-              <n-tag v-if="editing.clearKey" size="tiny" type="warning" :bordered="false">保存后清空，改用默认模型的 key</n-tag>
+              <n-tag v-if="modelModal.clearKey" size="tiny" type="warning" :bordered="false">保存后清空，改用顶层 key</n-tag>
               <n-tag v-else-if="editingMask.set" size="tiny" :bordered="false">已设置 · {{ editingMask.hint }}</n-tag>
-              <n-tag v-else-if="!editing.isBase && base.api_key && base.api_key.set" size="tiny" type="info" :bordered="false">
-                留空即复用默认模型的 key
-              </n-tag>
+              <n-tag v-else-if="modelModal.isBase" size="tiny" type="warning" :bordered="false">默认模型必须有自己的密钥</n-tag>
             </div>
           </n-form>
 
-          <div v-if="editing.note" class="probe-line" :class="editing.noteType" style="margin-top: 12px">{{ editing.note }}</div>
+          <div v-if="modelModal.note" class="probe-line" :class="modelModal.noteType" style="margin-top: 12px">{{ modelModal.note }}</div>
 
           <template #footer>
             <div class="row" style="justify-content: space-between">
-              <n-button quaternary size="small" :loading="editing.busy" @click="testEditing">测试连接</n-button>
+              <n-button quaternary size="small" :loading="modelModal.busy" @click="testDraft">测试连接</n-button>
               <div class="row">
-                <n-button size="small" @click="editing.open = false">取消</n-button>
-                <n-button size="small" type="primary" :loading="editing.busy" @click="saveEditing">保存</n-button>
+                <n-button size="small" @click="modelModal.open = false">取消</n-button>
+                <n-button size="small" type="primary" :loading="modelModal.busy" @click="saveModel">保存</n-button>
               </div>
+            </div>
+          </template>
+        </n-modal>
+
+        <n-modal
+          v-model:show="presetModal.open"
+          preset="card"
+          :title="presetModal.id ? '编辑角色组合' : '新建角色组合'"
+          style="width: min(640px, 94vw)"
+        >
+          <n-form label-placement="top">
+            <n-form-item label="名称">
+              <n-input v-model:value="presetModal.name" placeholder="例如：Gemini 对话 + DeepSeek 后台" maxlength="40" />
+            </n-form-item>
+            <n-form-item v-for="role in roleLabels" :key="role.id" :label="role.label">
+              <n-select
+                :value="presetModal.roles[role.id] || ''"
+                :options="modelOptions"
+                @update:value="(value) => (presetModal.roles[role.id] = value)"
+              />
+            </n-form-item>
+          </n-form>
+
+          <div v-if="presetModal.note" class="probe-line" :class="presetModal.noteType" style="margin-top: 12px">{{ presetModal.note }}</div>
+
+          <template #footer>
+            <div class="row" style="justify-content: flex-end">
+              <n-button size="small" @click="presetModal.open = false">取消</n-button>
+              <n-button size="small" type="primary" :loading="presetModal.busy" @click="savePreset">保存</n-button>
             </div>
           </template>
         </n-modal>

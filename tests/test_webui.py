@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,10 +27,17 @@ import pytest
 import yaml
 
 from stellar.config import BehaviorConfig, Secrets, check_config
+from stellar.core.billing import BillingStore, day_of
 from stellar.core.contracts import RequestContext
 from stellar.core.journal import ReplyJournal
 from stellar.webui import server as console
-from stellar.webui.schema import PROFILE_FIELDS, SECTIONS, describe, field_defaults
+from stellar.webui.schema import (
+    PROFILE_FIELDS,
+    SECTIONS,
+    describe,
+    describe_group_fields,
+    field_defaults,
+)
 from stellar.webui.yamlpatch import (
     ConfigDocument,
     PatchError,
@@ -37,6 +45,15 @@ from stellar.webui.yamlpatch import (
     encode_string,
     write_config,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_gate() -> None:
+    """限流计数是模块级字典，用例之间必须清干净，否则顺序会影响断言。"""
+    console._GATE_FAILS.clear()
+    yield
+    console._GATE_FAILS.clear()
+
 
 SAMPLE = """\
 # 顶部说明：这份文件的注释比字段值值钱
@@ -243,8 +260,13 @@ def test_write_config_backup_and_mode(work_dir: Path) -> None:
 
 
 def test_schema_covers_every_behavior_field() -> None:
-    """``models.py`` 里的每个字段都必须在控制台出现——漏了就等于「网页改不到」。"""
+    """``models.py`` 里的每个字段都必须在控制台出现——漏了就等于「网页改不到」。
+
+    接话参数按群配置，字段表由 ``describe_group_fields`` 提供；它和系统配置页的
+    字段表合起来要覆盖全部行为字段。
+    """
     described = {f"{section['id']}.{field['key']}" for section in describe() for field in section["fields"]}
+    described |= {field["path"] for field in describe_group_fields()}
     missing: list[str] = []
 
     for name, info in BehaviorConfig.model_fields.items():
@@ -413,19 +435,6 @@ def test_save_creates_missing_qq_and_model_sections(work_dir: Path) -> None:
     data = yaml.safe_load(updated)
     assert data["secrets"] == {"qq_appid": "102000001", "qq_client_secret": "test-secret"}
     assert data["llm"] == {"model": "deepseek-chat", "api_key": "sk-test"}
-
-
-def test_save_expense_query_setting_after_upgrade(work_dir: Path) -> None:
-    path = _write(work_dir)
-    state = _state(path)
-    assert "system" not in yaml.safe_load(SAMPLE)
-
-    for enabled in (True, False):
-        status, body = state.save({"system.allow_expense_query": enabled}, None, force=False)
-        assert status == 200 and body["ok"] and body["changed"], body
-        updated = path.read_text(encoding="utf-8")
-        assert updated.startswith(SAMPLE)
-        assert yaml.safe_load(updated)["system"] == {"allow_expense_query": enabled}
 
 
 @pytest.mark.parametrize(
@@ -618,7 +627,35 @@ def test_dashboard_reports_features_stats_and_recent(work_dir: Path) -> None:
     assert {item["name"] for item in data["features"]} >= {"触发", "旁听", "群风格", "联网搜索"}
     assert data["recent"][0]["text"] == "银灰精二需要什么材料"
     assert data["system"]["config_path"].endswith("config.yaml")
-    assert data["model"]["model"] == "deepseek-flash"
+    # 控制台首页不再展示模型参数：模型只在这一页之外（模型配置）看
+    assert "model" not in data
+
+
+def test_dashboard_reports_total_billing(work_dir: Path) -> None:
+    """首屏的总费用是账单全量求和，今日另给一份。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    store = BillingStore(work_dir / "billing")
+    now = time.time()
+    for cost in ("0.0012", "0.0034"):
+        store.append({
+            "timestamp": now, "day": day_of(now), "cost": cost,
+            "billing_status": "known", "status": "success", "attempt": 1, "latency_ms": 10,
+            "channel": "group", "channel_id": "g-1", "key_id": "k", "key_label": "K",
+            "provider": "deepseek", "model": "deepseek-chat", "purpose": "answer",
+            "usage": {}, "pricing": {},
+        })
+    state.billing = store
+
+    data = state.dashboard()
+    assert data["billing"] == {
+        "available": True, "total": "0.0046", "requests": 2,
+        "today": "0.0046", "today_requests": 2, "unknown": 0, "unpriced": 0,
+    }
+
+
+def test_dashboard_without_billing_reports_unavailable(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    assert state.dashboard()["billing"] == {"available": False}
 
 
 def test_dashboard_survives_missing_settings(work_dir: Path) -> None:
@@ -626,7 +663,6 @@ def test_dashboard_survives_missing_settings(work_dir: Path) -> None:
     state = console._State(config_path=_write(work_dir), settings=None, boot_error="配置坏了")
     data = state.dashboard()
     assert data["features"] == []
-    assert data["model"] == {}
     assert data["system"]["boot_error"] == "配置坏了"
 
 
@@ -756,6 +792,40 @@ def test_console_http_rejects_wrong_token(work_dir: Path) -> None:
         assert body["auth"] is True
     finally:
         handle.close()
+
+
+def test_gate_locks_source_after_repeated_failures() -> None:
+    """连续输错到上限后封禁，口令正确会清空计数。"""
+    console._GATE_FAILS.clear()
+    try:
+        for _ in range(console._GATE_MAX_FAILS - 1):
+            assert console.gate_failed("1.2.3.4", now=1000.0) == 0
+        assert console.gate_failed("1.2.3.4", now=1000.0) > 0
+        assert console.gate_failed("1.2.3.4", now=1001.0) > 0
+        # 别的来源不受牵连
+        assert console.gate_failed("5.6.7.8", now=1001.0) == 0
+        console.gate_reset("1.2.3.4")
+        assert console.gate_failed("1.2.3.4", now=1002.0) == 0
+        # 解封后重新计数，而不是继续保持封禁
+        assert console.gate_failed("1.2.3.4", now=2000.0) == 0
+    finally:
+        console._GATE_FAILS.clear()
+
+
+@pytest.mark.integration
+def test_console_http_returns_429_after_wrong_password_burst(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+    handle = console._build(state, "127.0.0.1", 0, "amiya168")
+    handle.start()
+    try:
+        codes = [_get(handle.url + "/api/bootstrap", token="wrong")[0] for _ in range(console._GATE_MAX_FAILS)]
+        assert codes[: console._GATE_MAX_FAILS - 1] == [401] * (console._GATE_MAX_FAILS - 1)
+        assert codes[-1] == 429
+        # 封禁窗口内不带口令的请求直接 429，不再走比对
+        assert _get(handle.url + "/api/bootstrap")[0] == 429
+    finally:
+        handle.close()
+        console._GATE_FAILS.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1216,3 +1286,352 @@ def test_relearn_all_requires_confirm_and_reports_count(work_dir: Path) -> None:
     assert not [item for item in calls if item[0] == "relearn-all"]
     assert state.sticker_action("relearn-all", {"confirm": True}) == (200, {"ok": True, "queued": 3})
     assert ("relearn-all",) in calls
+
+
+def test_expense_query_defaults_to_disabled_for_legacy_config() -> None:
+    raw = yaml.safe_load(SAMPLE)
+    assert "system" not in raw
+
+    missing, invalid, settings = check_config(raw, quiet=True)
+
+    assert not missing and not invalid
+    assert settings is not None and settings.behavior.system.allow_expense_query is False
+
+
+def test_save_expense_query_setting(work_dir: Path) -> None:
+    original = SAMPLE + "\nsystem: # 系统能力\n"
+    path = _write(work_dir, original)
+    state = _state(path)
+
+    for enabled in (True, False):
+        status, body = state.save({"system.allow_expense_query": enabled}, None, force=False)
+        assert status == 200 and body["ok"] and body["changed"], body
+        updated = path.read_text(encoding="utf-8")
+        assert updated.startswith(original)
+        assert yaml.safe_load(updated)["system"] == {"allow_expense_query": enabled}
+
+
+# ---------------------------------------------------------------------------
+# 群聊管理：接话参数从系统配置搬到这里
+# ---------------------------------------------------------------------------
+
+
+def test_ambient_join_fields_live_on_group_page() -> None:
+    """系统配置只留进程级旁听参数；开口频率与时机按群配。"""
+    ambient = next(section for section in describe() if section["id"] == "ambient")
+    assert {field["key"] for field in ambient["fields"]} == {"window_size", "persist", "dir", "max_groups"}
+
+    keys = {field["key"] for field in describe_group_fields()}
+    assert {"cooldown_s", "quota_per_hour", "quota_per_day", "join_confidence", "quiet_hours", "names"} <= keys
+    assert "window_size" not in keys and "dir" not in keys
+
+
+def test_group_view_needs_store_for_editing(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    view = state.groups_view()
+
+    assert view["ok"] is True
+    assert view["ambient"]["editable"] is False
+    assert view["groups"] == []
+    # 字段表照常返回：救援模式下也该看得见默认值
+    assert view["ambient"]["fields"]
+
+
+def test_group_overrides_round_trip(work_dir: Path) -> None:
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    path = _write(work_dir)
+    state = _state(path)
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+
+    status, body = state.save_group_ambient({"group": "g-1", "values": {"cooldown_s": 120.0}})
+    assert status == 200 and body["overrides"] == {"cooldown_s": 120.0}
+    assert [item["id"] for item in body["view"]["groups"]] == ["g-1"]
+    assert body["view"]["groups"][0]["override_count"] == 1
+
+    status, detail = state.group_detail("g-1")
+    assert status == 200
+    assert detail["overrides"] == {"cooldown_s": 120.0}
+    assert detail["ambient"]["effective"]["cooldown_s"] == 120.0
+    # 只有覆盖的那一项变了，其余仍跟随全局
+    assert detail["ambient"]["effective"]["quota_per_hour"] == detail["ambient"]["global"]["quota_per_hour"]
+    # 没有群信息目录时只降级这一块，不影响配置
+    assert detail["info_error"]
+
+    # 空 values = 恢复全部继承
+    status, body = state.save_group_ambient({"group": "g-1", "values": {}})
+    assert status == 200 and body["overrides"] == {}
+    assert body["view"]["groups"] == []
+
+
+def test_group_overrides_reject_global_only_and_invalid(work_dir: Path) -> None:
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    state = _state(_write(work_dir))
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+
+    status, body = state.save_group_ambient({"group": "g-1", "values": {"dir": "x"}})
+    assert status == 422 and "dir" in body["message"]
+
+    status, body = state.save_group_ambient({"group": "g-1", "values": {"cooldown_s": -5}})
+    assert status == 422 and "cooldown_s" in body["message"]
+
+    status, body = state.save_group_ambient({"group": "", "values": {}})
+    assert status == 400
+
+
+# ---------------------------------------------------------------------------
+# 已退群标记与删除群
+# ---------------------------------------------------------------------------
+
+BOUND_SAMPLE = SAMPLE + """
+profiles:
+  items:
+    - id: m1
+      name: M1
+      llm:
+        provider: deepseek
+        model: "deepseek-chat"
+  role_presets:
+    - id: p1
+      name: P1
+      roles:
+        chat: m1
+  active: p1
+  bindings:
+    - group: g1
+      preset: p1
+"""
+
+
+class _GroupDirectory:
+    """控制台线程看到的群目录替身：群名与在群状态都由用例直接给。"""
+
+    error = ""
+
+    def __init__(self, states: dict[str, bool | None]) -> None:
+        self._states = states
+
+    def resolve(self, ids):
+        return {}, ""
+
+    def membership(self, ids):
+        return {item: value for item, value in self._states.items() if item in ids and value is not None}, ""
+
+
+def test_group_membership_reports_left_group(work_dir: Path) -> None:
+    """在群状态单独成接口：列表首屏不等它，标记到了再染红。"""
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    state = _state(_write(work_dir))
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+    state.save_group_ambient({"group": "g1", "values": {"cooldown_s": 60.0}})
+    state.group_directory = _GroupDirectory({"g1": False})
+
+    assert state.group_membership(["g1"]) == {"ok": True, "states": {"g1": False}, "error": ""}
+    # 列表接口不下结论，避免被网络拖住
+    assert state.groups_view()["groups"][0]["in_group"] is None
+
+
+def test_group_membership_keeps_unknown_unknown(work_dir: Path) -> None:
+    """没白名单/超时时判不出来：前端不能把它当「已退群」染红。"""
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    state = _state(_write(work_dir))
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+    state.save_group_ambient({"group": "g1", "values": {"cooldown_s": 60.0}})
+    state.group_directory = _GroupDirectory({"g1": None})
+
+    assert state.group_membership(["g1"])["states"] == {}
+
+
+def test_delete_group_clears_binding_overrides_and_archives(work_dir: Path) -> None:
+    from stellar.config import AmbientConfig, GroupConfigStore
+
+    path = _write(work_dir, BOUND_SAMPLE)
+    state = _state(path)
+    state.group_config = GroupConfigStore(work_dir / "group-config", AmbientConfig())
+    state.group_config.save_ambient("g1", {"cooldown_s": 60.0})
+
+    calls: list[tuple[str, str]] = []
+
+    def reset(name):
+        return lambda group: calls.append((name, group)) or True
+
+    state.sources.update(
+        {
+            "style": console.PageSource(snapshot=lambda: {"groups": []}, reset=reset("style")),
+            "kb": console.PageSource(snapshot=lambda: {"groups": []}, reset=reset("kb")),
+        }
+    )
+
+    status, body = state.delete_group({"group": "g1"})
+
+    assert status == 200 and body["ok"] is True
+    assert body["unbound"] is True and body["cleared_overrides"] is True
+    assert body["view"]["groups"] == []
+    assert ("style", "g1") in calls and ("kb", "g1") in calls
+    assert state.group_config.groups() == []
+    assert "bindings" not in path.read_text(encoding="utf-8") or "g1" not in path.read_text(encoding="utf-8")
+
+
+def test_delete_group_requires_id(work_dir: Path) -> None:
+    state = _state(_write(work_dir))
+    status, body = state.delete_group({"group": " "})
+    assert status == 400 and body["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# 屏蔽用户：名单接口与群列表计数
+# ---------------------------------------------------------------------------
+
+from stellar.config import Blocklist  # noqa: E402
+
+
+def _blocked_state(work_dir: Path):
+    state = _state(_write(work_dir))
+    state.blocklist = Blocklist(work_dir / "group-block")
+    return state
+
+
+def test_group_detail_exposes_blocklist(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+    state.blocklist.set_level("g1", "u-1", "drop")
+
+    status, detail = state.group_detail("g1")
+
+    assert status == 200
+    assert detail["blocked"]["levels"] == ["ignore", "drop"]
+    assert detail["blocked"]["users"][0]["user_id"] == "u-1"
+    assert detail["blocked"]["users"][0]["level"] == "drop"
+
+
+def test_save_blocked_round_trip(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+
+    status, body = state.save_blocked({"group": "g1", "user_id": "u-1", "level": "ignore"})
+    assert status == 200 and body["ok"] and body["blocked_count"] == 1
+    assert body["users"][0]["level"] == "ignore"
+    # 只被屏蔽过的群也要出现在列表里
+    assert [item["id"] for item in state.groups_view()["groups"]] == ["g1"]
+
+    status, body = state.save_blocked({"group": "g1", "user_id": "u-1", "level": "drop"})
+    assert status == 200 and body["users"][0]["level"] == "drop"
+
+    status, body = state.save_blocked({"group": "g1", "user_id": "u-1", "action": "remove"})
+    assert status == 200 and body["blocked_count"] == 0
+    assert state.blocklist.level("g1", "u-1") == ""
+
+
+def test_save_blocked_validates(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+
+    assert state.save_blocked({"group": "g1", "user_id": "u-1", "level": "mute"})[0] == 422
+    assert state.save_blocked({"group": "", "user_id": "u-1", "level": "ignore"})[0] == 400
+    assert state.save_blocked({"group": "g1", "user_id": "", "level": "ignore"})[0] == 400
+
+
+def test_delete_group_clears_blocklist(work_dir: Path) -> None:
+    state = _blocked_state(work_dir)
+    state.blocklist.set_level("g1", "u-1", "ignore")
+
+    status, body = state.delete_group({"group": "g1"})
+
+    assert status == 200 and body["cleared_blocked"] is True
+    assert state.blocklist.groups() == []
+
+
+# ---------------------------------------------------------------------------
+# 多段分群配置、版本冲突、观察期、工具调参与信号学习视图
+# ---------------------------------------------------------------------------
+
+
+def test_group_config_multi_section_conflict_and_self_tune_reset(work_dir: Path) -> None:
+    from stellar.config import BehaviorConfig, GroupConfigStore
+    from stellar.webui.schema import describe_group_sections
+
+    secs = describe_group_sections(tts_provider="deepseek")
+    sec_map = {item["id"]: item for item in secs}
+    assert "ambient" in sec_map and "reply" in sec_map and "tts" in sec_map
+    assert "api_key" not in {f["key"] for f in sec_map["web"]["fields"]}
+    assert "speed" not in {f["key"] for f in sec_map["tts"]["fields"]}
+
+    state = _state(_write(work_dir))
+    store = GroupConfigStore(work_dir / "group-config", BehaviorConfig())
+    state.group_config = store
+    state.observe_status = lambda gid: {
+        "active": True,
+        "seen": 4,
+        "target": 10,
+        "observe_only": False,
+    }
+
+    status, body = state.save_group_config(
+        {
+            "group": "g-multi",
+            "version": 0,
+            "set": {
+                "ambient": {"observe_follow_style": True},
+                "reply": {"max_chars": 500},
+            },
+        }
+    )
+    assert status == 200
+    assert body["version"] == 1
+    assert body["section_overrides"]["reply"] == {"max_chars": 500}
+
+    # 过期版本号 -> 409 conflict
+    status_conflict, conflict_body = state.save_group_config(
+        {"group": "g-multi", "version": 0, "set": {"reply": {"max_chars": 400}}}
+    )
+    assert status_conflict == 409
+    assert conflict_body["code"] == "conflict"
+
+    # 写入自调节状态后，通过控制台撤销应只清工具字段并保留手工字段
+    store.patch_group(
+        "g-multi",
+        set_sections={"ambient": {"cooldown_s": 900.0}},
+        self_tune={
+            "profile": {"proactive_level": 0.25},
+            "managed_fields": ["ambient.cooldown_s"],
+            "history": [{"reason": "测试", "action": "set"}],
+        },
+    )
+
+    _, detail = state.group_detail("g-multi")
+    assert detail["version"] == 2
+    assert detail["observing"]["active"] is True
+    assert detail["self_tune"]["managed_fields"] == ["ambient.cooldown_s"]
+    assert detail["effective_sections"]["reply"]["max_chars"] == 500
+    assert len(detail["group_sections"]) >= 10
+
+    status_reset, reset_body = state.reset_group_self_tune({"group": "g-multi"})
+    assert status_reset == 200 and reset_body["cleared"] is True
+    assert reset_body["section_overrides"] == {
+        "ambient": {"observe_follow_style": True},
+        "reply": {"max_chars": 500},
+    }
+
+
+def test_read_parsed_caches_yaml_until_file_changes(work_dir: Path, monkeypatch) -> None:
+    path = _write(work_dir)
+    state = _state(path)
+    parse_calls = 0
+    original_parse = console._parse_raw
+
+    def counted_parse(text: str):
+        nonlocal parse_calls
+        parse_calls += 1
+        return original_parse(text)
+
+    monkeypatch.setattr(console, "_parse_raw", counted_parse)
+
+    first, _ = state._read_parsed()
+    second, _ = state._read_parsed()
+    assert first is second
+    assert parse_calls == 1
+
+    state.save({"ambient.cooldown_s": 333.0}, None, force=False)
+    third, _ = state._read_parsed()
+    assert parse_calls == 2
+    assert third["ambient"]["cooldown_s"] == 333.0

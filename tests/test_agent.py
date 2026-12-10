@@ -141,6 +141,30 @@ async def test_tool_specs_are_passed_to_llm(make_agent: Callable[..., Agent]) ->
     assert llm.calls[0]["tool_names"] == ["search"]
 
 
+async def test_join_mode_gets_no_tool_specs(make_agent: Callable[..., Agent]) -> None:
+    """接话这轮不用工具：直接跳过 open_sessions 与工具探测，不给函数声明且不误报不可用。"""
+    llm = FakeLLMClient([text_response("-")])
+    agent = make_agent(llm, [_session()])
+    opened = 0
+    original_open = agent.provider.open_sessions
+
+    def tracking_open():
+        nonlocal opened
+        opened += 1
+        return original_open()
+
+    agent.provider.open_sessions = tracking_open  # type: ignore[method-assign]
+
+    result = await agent.run(session_key="ambient:1", user_text="群聊记录", history=[], mode="join")
+
+    assert opened == 0
+    assert llm.calls[0]["tool_names"] == []
+    assert result.tools == 0
+    assert result.kb_ok is False
+    assert result.degraded is False
+    assert result.text == "-"
+
+
 # ---------------------------------------------------------------------------
 # ② 零工具直答
 # ---------------------------------------------------------------------------

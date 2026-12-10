@@ -36,9 +36,11 @@ class StickerCollector:
     def __init__(
         self, store: StickerStore, *, renderer: StickerRenderer | None, fetch: FetchBytes,
         get_config: Callable[[], StickerConfig], queue_available: Callable[[], bool], enqueue: Enqueue,
+        cfg_of: Callable[[str], StickerConfig] | None = None,
     ) -> None:
         self.store = store
         self.get_config = get_config
+        self._cfg_of = cfg_of
         self.renderer = renderer
         self.fetch = fetch
         self.queue_available = queue_available
@@ -51,9 +53,17 @@ class StickerCollector:
         self._new_groups: dict[str, deque[float]] = {}
         self._affinity_groups: dict[str, deque[float]] = {}
 
+    def _cfg_for(self, group_id: str) -> StickerConfig:
+        if self._cfg_of is None or not group_id:
+            return self.get_config()
+        try:
+            return self._cfg_of(group_id)
+        except Exception:
+            return self.get_config()
+
     def observe(self, ctx: RequestContext) -> None:
-        cfg = self.get_config()
         group_id = ctx.channel_id
+        cfg = self._cfg_for(group_id)
         if (not cfg.enabled or not cfg.collect_enabled or not cfg.collect_faces
                 or ctx.channel != "group" or not group_id
                 or group_id in cfg.collect_exclude_groups):
@@ -123,7 +133,7 @@ class StickerCollector:
 
     def _preflight(self, group_id: str, epoch: int) -> tuple[bool, bool]:
         with self.store.lock:
-            cfg = self.get_config()
+            cfg = self._cfg_for(group_id)
             if epoch != self.store.epoch or not self._eligible(cfg, group_id):
                 return False, False
             now = time.monotonic()
@@ -188,14 +198,14 @@ class StickerCollector:
         collecting = source == "face"
         with self.store.lock:
             start_epoch = self.store.epoch if epoch is None else epoch
-            cfg = self.get_config()
+            cfg = self._cfg_for(group_id)
             if self.store.epoch != start_epoch or (collecting and not self._eligible(cfg, group_id)):
                 return "full", sid
             if exact := self.store.exact(sid, digest):
                 return self._record_match(exact, group_id, affinity, cfg)
         fingerprint = self.renderer.fingerprint(data) if self.renderer else None
         with self.store.lock:
-            cfg = self.get_config()
+            cfg = self._cfg_for(group_id)
             if self.store.epoch != start_epoch or (collecting and not self._eligible(cfg, group_id)):
                 return "full", sid
             if match := self.store.exact(sid, digest) or self.store.similar(fingerprint, cfg):
@@ -205,7 +215,7 @@ class StickerCollector:
         if still is not None and (len(still) > MAX_STILL_BYTES or image_ext(still) != "png"):
             still = None
         with self.store.lock:
-            cfg = self.get_config()
+            cfg = self._cfg_for(group_id)
             if self.store.epoch != start_epoch or (collecting and not self._eligible(cfg, group_id)):
                 return "full", sid
             if match := self.store.exact(sid, digest) or self.store.similar(fingerprint, cfg):

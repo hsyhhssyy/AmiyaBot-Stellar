@@ -182,12 +182,12 @@
       };
     },
     template: `
-      <div class="stack">
+      <div class="view">
         <div class="page-head">
           <div class="sticker-stats">
-            <span>队列 <strong class="num">{{ stats.queue_size || 0 }}</strong></span>
-            <span>今日学习 <strong class="num">{{ stats.learned_today || 0 }}</strong></span>
-            <span>连续失败 <strong class="num">{{ stats.consecutive_failures || 0 }}</strong></span>
+            <span class="sticker-stat-pill">队列 <strong class="num">{{ stats.queue_size || 0 }}</strong></span>
+            <span class="sticker-stat-pill">今日学习 <strong class="num">{{ stats.learned_today || 0 }}</strong></span>
+            <span class="sticker-stat-pill">连续失败 <strong class="num">{{ stats.consecutive_failures || 0 }}</strong></span>
           </div>
           <div class="page-head-actions">
             <n-button quaternary size="small" :loading="loading" @click="load">立即刷新</n-button>
@@ -217,32 +217,34 @@
           <aside class="sticker-filters"><n-menu :value="status" :options="filters" :indent="12" @update:value="status = $event" /></aside>
           <div class="stack sticker-content">
             <n-input v-model:value="query" placeholder="搜索" clearable />
-            <n-spin :show="loading">
-              <div v-if="visible.length" class="sticker-grid">
-                <article v-for="item in visible" :key="item.id" class="sticker-card">
-                  <img class="sticker-image" :src="imageUrl(item.id)" :alt="item.meaning || item.id" loading="lazy" referrerpolicy="no-referrer" />
-                  <div class="sticker-card-body">
-                    <div class="row-between">
-                      <n-tag size="small" :type="statusMeta(item.status).type" :bordered="false">{{ statusMeta(item.status).label }}</n-tag>
-                      <n-button size="tiny" quaternary :type="item.pinned ? 'primary' : 'default'" :disabled="busy" @click="action('update', { id: item.id, pinned: !item.pinned })">置顶</n-button>
+            <n-spin :show="loading" class="sticker-spin">
+              <div class="sticker-scroll">
+                <div v-if="visible.length" class="sticker-grid">
+                  <article v-for="item in visible" :key="item.id" class="sticker-card">
+                    <img class="sticker-image" :src="imageUrl(item.id)" :alt="item.meaning || item.id" loading="lazy" referrerpolicy="no-referrer" />
+                    <div class="sticker-card-body">
+                      <div class="row-between">
+                        <n-tag size="small" :type="statusMeta(item.status).type" :bordered="false">{{ statusMeta(item.status).label }}</n-tag>
+                        <n-button size="tiny" quaternary :type="item.pinned ? 'primary' : 'default'" :disabled="busy" @click="action('update', { id: item.id, pinned: !item.pinned })">置顶</n-button>
+                      </div>
+                      <strong class="sticker-meaning">{{ item.meaning || '—' }}</strong>
+                      <div class="sticker-tags"><n-tag v-for="tag in [...(item.emotions || []), ...(item.scenes || [])]" :key="tag" size="small" :bordered="false">{{ tag }}</n-tag></div>
+                      <div class="muted sticker-counts">使用 {{ S.fmtNumber(item.seen || 0) }} · 被选 {{ S.fmtNumber(item.offered || 0) }} · 发送 {{ S.fmtNumber(item.sent || 0) }}</div>
+                      <div v-if="item.error || item.unsafe_reason" class="sticker-error">{{ item.error || item.unsafe_reason }}</div>
+                      <div class="sticker-actions">
+                        <n-button size="tiny" :disabled="busy" @click="edit(item)">改标签</n-button>
+                        <n-button size="tiny" quaternary :disabled="busy || item.status === 'blocked'" @click="action('relearn', { id: item.id })">重新学习</n-button>
+                        <n-button size="tiny" quaternary :disabled="busy" @click="action(item.status === 'blocked' ? 'unblock' : 'block', { id: item.id })">{{ item.status === 'blocked' ? '解除' : '拉黑' }}</n-button>
+                        <n-popconfirm @positive-click="action('delete', { id: item.id })">
+                          <template #trigger><n-button size="tiny" quaternary type="error" :disabled="busy">删除</n-button></template>
+                          删除表情？不可撤销。
+                        </n-popconfirm>
+                      </div>
                     </div>
-                    <strong class="sticker-meaning">{{ item.meaning || '—' }}</strong>
-                    <div class="sticker-tags"><n-tag v-for="tag in [...(item.emotions || []), ...(item.scenes || [])]" :key="tag" size="small" :bordered="false">{{ tag }}</n-tag></div>
-                    <div class="muted sticker-counts">使用 {{ S.fmtNumber(item.seen || 0) }} · 被选 {{ S.fmtNumber(item.offered || 0) }} · 发送 {{ S.fmtNumber(item.sent || 0) }}</div>
-                    <div v-if="item.error || item.unsafe_reason" class="sticker-error">{{ item.error || item.unsafe_reason }}</div>
-                    <div class="sticker-actions">
-                      <n-button size="tiny" :disabled="busy" @click="edit(item)">改标签</n-button>
-                      <n-button size="tiny" quaternary :disabled="busy || item.status === 'blocked'" @click="action('relearn', { id: item.id })">重新学习</n-button>
-                      <n-button size="tiny" quaternary :disabled="busy" @click="action(item.status === 'blocked' ? 'unblock' : 'block', { id: item.id })">{{ item.status === 'blocked' ? '解除' : '拉黑' }}</n-button>
-                      <n-popconfirm @positive-click="action('delete', { id: item.id })">
-                        <template #trigger><n-button size="tiny" quaternary type="error" :disabled="busy">删除</n-button></template>
-                        删除表情？不可撤销。
-                      </n-popconfirm>
-                    </div>
-                  </div>
-                </article>
+                  </article>
+                </div>
+                <div v-else class="empty-line">暂无数据</div>
               </div>
-              <div v-else class="empty-line">暂无数据</div>
             </n-spin>
             <div class="row-between">
               <span class="muted">{{ filtered.length }} / {{ items.length }}</span>

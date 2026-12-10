@@ -471,168 +471,173 @@
       };
     },
     template: `
-      <div class="config-shell">
-        <aside class="config-nav">
-          <n-input
-            ref="searchBox"
-            v-model:value="query"
-            size="small"
-            placeholder="搜索字段"
-            clearable
-            class="config-search"
-          >
-            <template #prefix>
-              <n-icon>
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                  <circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>
-                </svg>
-              </n-icon>
-            </template>
-          </n-input>
-          <n-select
-            class="config-select"
-            :value="current"
-            :options="plainNavOptions"
-            @update:value="(value) => { current = value; query = ''; }"
-          />
-          <div class="config-menu">
-            <n-menu
+      <div class="view">
+        <div class="config-shell">
+          <aside class="config-nav">
+            <n-input
+              ref="searchBox"
+              v-model:value="query"
+              size="small"
+              placeholder="搜索字段"
+              clearable
+              class="config-search"
+            >
+              <template #prefix>
+                <n-icon>
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>
+                  </svg>
+                </n-icon>
+              </template>
+              <template v-if="!query" #suffix>
+                <span class="kbd hide-sm">⌘K</span>
+              </template>
+            </n-input>
+            <n-select
+              class="config-select"
               :value="current"
-              :options="navOptions"
-              :indent="14"
+              :options="plainNavOptions"
               @update:value="(value) => { current = value; query = ''; }"
             />
-          </div>
-        </aside>
+            <div class="config-menu">
+              <n-menu
+                :value="current"
+                :options="navOptions"
+                :indent="14"
+                @update:value="(value) => { current = value; query = ''; }"
+              />
+            </div>
+          </aside>
 
-        <div class="config-body">
-          <div class="page-head">
-            <div>
-              <p class="mono truncate" style="font-size: 11.5px; margin: 0; max-width: 62vw">{{ fileNote.join(' · ') }}</p>
-            </div>
-            <div class="page-head-actions">
-              <n-button quaternary size="small" @click="openRaw">查看原文</n-button>
-              <n-button type="primary" size="small" :loading="store.saving" :disabled="!isDirty" @click="save()">
-                保存更改
-                <template #icon v-if="isDirty"><span class="save-dot"></span></template>
-              </n-button>
-            </div>
-          </div>
-
-          <n-alert
-            v-if="totalIssues"
-            type="warning"
-            :bordered="false"
-            style="margin-bottom: 14px"
-            title="有配置项会让下次启动失败"
-          >
-            <div class="row row-wrap">
-              <span>{{ totalIssues }} 项配置待修正，补齐后才能正常启动。</span>
-              <n-button text type="warning" size="tiny" @click="issuesOpen = !issuesOpen">
-                {{ issuesOpen ? '收起' : '看看是哪些' }}
-              </n-button>
-            </div>
-            <div v-if="issuesOpen" class="stack" style="gap: 6px; margin-top: 10px">
-              <div v-for="(issue, index) in store.data.issues" :key="index" class="row" style="align-items: flex-start">
-                <n-button v-if="issue.path" text type="primary" size="tiny" @click="locateIssue(issue)">定位</n-button>
-                <span class="mono" style="font-size: 11.5px">{{ issue.path || '—' }}</span>
-                <span class="muted" style="font-size: 12px">{{ issue.message }}</span>
+          <div class="config-body">
+            <div class="page-head">
+              <div class="config-file-chip mono truncate" :title="fileNote.join(' · ')">
+                {{ fileNote.join(' · ') }}
+              </div>
+              <div class="page-head-actions">
+                <n-button quaternary size="small" @click="openRaw">查看原文</n-button>
+                <n-button type="primary" size="small" :loading="store.saving" :disabled="!isDirty" @click="save()">
+                  保存更改
+                  <template #icon v-if="isDirty"><span class="save-dot"></span></template>
+                </n-button>
               </div>
             </div>
-          </n-alert>
 
-          <div v-if="query.trim()" class="stack">
-            <div class="muted" style="font-size: 12.5px">找到 {{ searchResults.length }} 个字段</div>
-            <div v-if="!searchResults.length" class="empty-line">没有匹配的字段</div>
-            <n-list v-else hoverable clickable>
-              <n-list-item v-for="item in searchResults" :key="item.section.id + '.' + item.field.key" @click="jumpTo(item)">
-                <div class="row-between">
-                  <div class="grow">
-                    <div style="font-weight: 560">{{ item.field.label }}</div>
-                    <div class="muted mono" style="font-size: 11px">
-                      {{ item.section.title }} · {{ item.field.key }}{{ item.server ? '（服务端字段）' : '' }}
-                    </div>
-                  </div>
-                  <n-tag v-if="item.field.advanced" size="small" :bordered="false">高级</n-tag>
+            <n-alert
+              v-if="totalIssues"
+              type="warning"
+              :bordered="false"
+              title="有配置项会让下次启动失败"
+            >
+              <div class="row row-wrap">
+                <span>{{ totalIssues }} 项配置待修正，补齐后才能正常启动。</span>
+                <n-button text type="warning" size="tiny" @click="issuesOpen = !issuesOpen">
+                  {{ issuesOpen ? '收起' : '看看是哪些' }}
+                </n-button>
+              </div>
+              <div v-if="issuesOpen" class="stack" style="gap: 6px; margin-top: 10px">
+                <div v-for="(issue, index) in store.data.issues" :key="index" class="row" style="align-items: flex-start">
+                  <n-button v-if="issue.path" text type="primary" size="tiny" @click="locateIssue(issue)">定位</n-button>
+                  <span class="mono" style="font-size: 11.5px">{{ issue.path || '—' }}</span>
+                  <span class="muted" style="font-size: 12px">{{ issue.message }}</span>
                 </div>
-              </n-list-item>
-            </n-list>
-          </div>
+              </div>
+            </n-alert>
 
-          <n-card v-else-if="section" :title="section.title" size="small">
-            <template #header-extra>
-              <n-tag size="small" :bordered="false">
-                {{ section.widget === 'servers' ? store.servers.length + ' 个服务端' : section.fields.length + ' 项' }}
-              </n-tag>
-            </template>
-
-            <div v-if="section.widget === 'servers'" class="stack" style="margin-bottom: 16px">
-              <n-card v-for="(server, index) in store.servers" :key="server._key || index" size="small" class="server-card">
-                <template #header>
-                  <div class="row">
-                    <span class="mono" style="font-weight: 600">{{ server.name || '未命名服务端' }}</span>
-                    <n-tag size="tiny" :type="server.enabled ? 'success' : 'default'" :bordered="false">
-                      {{ server.enabled ? '启用' : '停用' }}
-                    </n-tag>
-                    <n-tag v-if="serverErrorCount(index)" size="tiny" type="error" :bordered="false">
-                      {{ serverErrorCount(index) }} 项待修正
-                    </n-tag>
+            <div v-if="query.trim()" class="stack">
+              <div class="muted" style="font-size: 12.5px">找到 {{ searchResults.length }} 个字段</div>
+              <div v-if="!searchResults.length" class="empty-line">没有匹配的字段</div>
+              <n-list v-else hoverable clickable>
+                <n-list-item v-for="item in searchResults" :key="item.section.id + '.' + item.field.key" @click="jumpTo(item)">
+                  <div class="row-between">
+                    <div class="grow">
+                      <div style="font-weight: 560">{{ item.field.label }}</div>
+                      <div class="muted mono" style="font-size: 11px">
+                        {{ item.section.title }} · {{ item.field.key }}{{ item.server ? '（服务端字段）' : '' }}
+                      </div>
+                    </div>
+                    <n-tag v-if="item.field.advanced" size="small" :bordered="false">高级</n-tag>
                   </div>
-                </template>
-                <template #header-extra>
-                  <n-popconfirm @positive-click="removeServer(index)">
-                    <template #trigger>
-                      <n-button size="tiny" quaternary type="error">删除</n-button>
-                    </template>
-                    删掉这个服务端？保存后其工具立即不可用。
-                  </n-popconfirm>
-                </template>
-                <n-form label-placement="top">
-                  <div class="field-grid">
-                    <st-server-field
-                      v-for="field in store.data.serverFields"
-                      :key="field.key"
-                      :field="field"
-                      :server="server"
-                      :index="index"
-                    />
-                  </div>
-                </n-form>
-              </n-card>
-              <n-button dashed block @click="addServer">添加服务端</n-button>
+                </n-list-item>
+              </n-list>
             </div>
 
-            <n-form label-placement="top">
-              <div class="field-grid">
-                <st-field v-for="field in normalFields" :key="field.key" :section="section" :field="field" />
-              </div>
-            </n-form>
+            <n-card v-else-if="section" :title="section.title" size="small">
+              <template #header-extra>
+                <n-tag size="small" :bordered="false">
+                  {{ section.widget === 'servers' ? store.servers.length + ' 个服务端' : section.fields.length + ' 项' }}
+                </n-tag>
+              </template>
 
-            <div v-if="advancedFields.length" class="advanced-block">
-              <button class="advanced-toggle" type="button" :aria-expanded="String(advancedOpen)" @click="toggleAdvanced">
-                <span class="caret" :class="{ 'is-open': advancedOpen }">›</span>
-                高级参数<span class="advanced-count">{{ advancedFields.length }}</span>
-              </button>
-              <n-form v-show="advancedOpen" label-placement="top">
+              <div v-if="section.widget === 'servers'" class="stack" style="margin-bottom: 16px">
+                <n-card v-for="(server, index) in store.servers" :key="server._key || index" size="small" class="server-card">
+                  <template #header>
+                    <div class="row">
+                      <span class="mono" style="font-weight: 600">{{ server.name || '未命名服务端' }}</span>
+                      <n-tag size="tiny" :type="server.enabled ? 'success' : 'default'" :bordered="false">
+                        {{ server.enabled ? '启用' : '停用' }}
+                      </n-tag>
+                      <n-tag v-if="serverErrorCount(index)" size="tiny" type="error" :bordered="false">
+                        {{ serverErrorCount(index) }} 项待修正
+                      </n-tag>
+                    </div>
+                  </template>
+                  <template #header-extra>
+                    <n-popconfirm @positive-click="removeServer(index)">
+                      <template #trigger>
+                        <n-button size="tiny" quaternary type="error">删除</n-button>
+                      </template>
+                      删掉这个服务端？保存后其工具立即不可用。
+                    </n-popconfirm>
+                  </template>
+                  <n-form label-placement="top">
+                    <div class="field-grid">
+                      <st-server-field
+                        v-for="field in store.data.serverFields"
+                        :key="field.key"
+                        :field="field"
+                        :server="server"
+                        :index="index"
+                      />
+                    </div>
+                  </n-form>
+                </n-card>
+                <n-button dashed block @click="addServer">添加服务端</n-button>
+              </div>
+
+              <n-form label-placement="top">
                 <div class="field-grid">
-                  <st-field v-for="field in advancedFields" :key="field.key" :section="section" :field="field" />
+                  <st-field v-for="field in normalFields" :key="field.key" :section="section" :field="field" />
                 </div>
               </n-form>
-            </div>
-          </n-card>
-        </div>
-      </div>
 
-      <div v-if="isDirty" class="savebar">
-        <div class="savebar-inner">
-          <div class="row">
-            <span class="pulse" aria-hidden="true"></span>
-            <span>{{ isDirty }} 项未保存</span>
-            <span class="muted" style="font-size: 12px">保存后立即生效</span>
+              <div v-if="advancedFields.length" class="advanced-block">
+                <button class="advanced-toggle" type="button" :aria-expanded="String(advancedOpen)" @click="toggleAdvanced">
+                  <span class="caret" :class="{ 'is-open': advancedOpen }">›</span>
+                  高级参数<span class="advanced-count">{{ advancedFields.length }}</span>
+                </button>
+                <n-form v-show="advancedOpen" label-placement="top">
+                  <div class="field-grid">
+                    <st-field v-for="field in advancedFields" :key="field.key" :section="section" :field="field" />
+                  </div>
+                </n-form>
+              </div>
+            </n-card>
           </div>
-          <div class="row">
-            <n-button quaternary size="small" @click="discard">放弃更改</n-button>
-            <n-button type="primary" size="small" :loading="store.saving" @click="save()">保存更改</n-button>
+        </div>
+
+        <div v-if="isDirty" class="savebar">
+          <div class="savebar-inner">
+            <div class="row">
+              <span class="pulse" aria-hidden="true"></span>
+              <span>{{ isDirty }} 项未保存</span>
+              <span class="muted hide-sm" style="font-size: 12px">保存后立即生效</span>
+              <span class="kbd hide-sm">⌘S</span>
+            </div>
+            <div class="row">
+              <n-button quaternary size="small" @click="discard">放弃更改</n-button>
+              <n-button type="primary" size="small" :loading="store.saving" @click="save()">保存更改</n-button>
+            </div>
           </div>
         </div>
       </div>

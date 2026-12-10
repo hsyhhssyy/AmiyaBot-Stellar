@@ -239,8 +239,8 @@ async def test_turn_does_not_send_sticker_blocked_at_final_quota_check(tmp_path,
     original_path = service.send_path
     original_allow = service.allow
 
-    def observed_path(sticker):
-        path = original_path(sticker)
+    def observed_path(sticker, **kwargs):
+        path = original_path(sticker, **kwargs)
         assert path
         generated_path.set()
         return path
