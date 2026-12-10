@@ -22,7 +22,7 @@ from weakref import WeakValueDictionary
 from stellar.agent.agent import Agent, AgentResult
 from stellar.agent.pool import AgentPool, AgentRoute
 from stellar.agent.prompt import SILENT_TOKEN, build_group_context, build_join_prompt
-from stellar.config import AmbientConfig, Blocklist, BotConfig, ImageConfig, ReplyConfig
+from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, BotConfig, ImageConfig, ReplyConfig
 from stellar.conversation.ambient import (
     AmbientBuffer,
     AmbientEntry,
@@ -50,7 +50,15 @@ from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
 from stellar.core import wire
 from stellar.core.billing import billing_scope, session_scope
-from stellar.core.contracts import STICKER_ONLY_TEXT, ImageFetcher, ReplyChannel, RequestContext, TTSClient
+from stellar.core.contracts import (
+    STICKER_ONLY_TEXT,
+    ImageFetcher,
+    ReplyChannel,
+    RequestContext,
+    TTSClient,
+    TTSParams,
+    tool_call_scope,
+)
 from stellar.core.errors import (
     AgentTimeout,
     LLMError,
@@ -748,6 +756,7 @@ class Pipeline:
         image_cfg: ImageConfig | None = None,
         ambient_cfg: AmbientConfig | None = None,
         ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
+        group_cfg_of: Callable[[str], BehaviorConfig] | None = None,
         blocklist: Blocklist | None = None,
         tickets: ButtonTicketStore | None = None,
         limiter: ConcurrencyLimiter | None = None,
@@ -775,6 +784,7 @@ class Pipeline:
         self.ambient_cfg = ambient_cfg or AmbientConfig()
         # 分群覆盖：有的群更安静、有的群允许它叫别的名字，按群解析一次再取字段
         self._ambient_cfg_of = ambient_cfg_of
+        self._group_cfg_of = group_cfg_of
         # 屏蔽名单：网关已经挡过一刀，这里是主链路自己的兜底（引用、按钮、命令都可能绕过网关）
         self.blocklist = blocklist
         # 旁听缓冲：主链路（@ / 叫名字）的回复也要写进去，否则旁听侧不知道机器人说过什么。
@@ -863,8 +873,20 @@ class Pipeline:
                 channel, channel_id = "public", ""
         for index, route in enumerate(routes):
             purpose = "join" if kwargs.get("mode") == "join" else "answer"
+            scope_channel = billing_ctx.channel if billing_ctx is not None else channel
+            scope_id = (
+                billing_ctx.channel_id
+                if billing_ctx is not None and billing_ctx.channel == "group"
+                else channel_id
+            )
             with billing_scope(channel, channel_id, purpose, route.profile):
-                result = await route.agent.run(**kwargs)
+                with tool_call_scope(
+                    scope_channel,
+                    scope_id,
+                    user_id=billing_ctx.user_id if billing_ctx is not None else "",
+                    is_admin=bool(billing_ctx.is_admin) if billing_ctx is not None else False,
+                ):
+                    result = await route.agent.run(**kwargs)
             reason = str(result.reason or "")
             if not reason.startswith("llm_") or index == len(routes) - 1:
                 return result, route
@@ -877,6 +899,13 @@ class Pipeline:
     async def _dispatch(self, ctx: RequestContext, key: str, rec: dict[str, Any] | None) -> None:
         """一条消息的实际处理流程（``rec`` 为空表示这个部署没开记录）。"""
         log = get_logger(key, stage="recv")
+        snap = self._group_snap(ctx)
+        reply_cfg = snap.reply if snap is not None else self.reply_cfg
+        image_cfg = snap.images if snap is not None else self.image_cfg
+        ambient_cfg = snap.ambient if snap is not None else self._ambient_for(ctx)
+        queue_wait_s = snap.concurrency.queue_wait_s if snap is not None else self.queue_wait_s
+        tts_on = (snap.tts.enabled and self.tts is not None) if snap is not None else (self.tts is not None)
+        tts_params = self._tts_params(snap)
         text = (ctx.text or "").strip()
         event(
             rec,
@@ -887,7 +916,7 @@ class Pipeline:
         )
         # 用户发语音就必定回语音：他在用语音，多半不方便看屏，回一段文字等于没回。
         # TTS 没开时不做这个承诺——没能力就别假装。模型写 ``[[语音]]`` 是另一条触发路径。
-        speak = bool(ctx.has_voice and self.tts is not None)
+        speak = bool(ctx.has_voice and tts_on)
         want_voice = speak
         # 语音只记长度和预览：转写质量只有看日志才知道该不该接真正的 ASR
         if ctx.has_voice:
@@ -941,7 +970,7 @@ class Pipeline:
         if self.control is not None and ctx.channel == "group":
             group_id = ctx.channel_id
             if detect_silence_command(ctx.text):
-                seconds = float(self._ambient_for(ctx).silence_s)
+                seconds = float(ambient_cfg.silence_s)
                 self.control.silence(group_id, seconds)
                 log.info(f"silenced group={group_id} user={ctx.user_id} for={seconds:g}s")
                 self._mark(rec, MODE_COMMAND, STATUS_SKIPPED, f"静默指令：{seconds:g}s 内不再开口")
@@ -985,14 +1014,14 @@ class Pipeline:
             return
 
         images_started = time.monotonic()
-        images = await self._prepare_images(ctx, log, rec)
+        images = await self._prepare_images(ctx, log, rec, image_cfg=image_cfg)
         self._stage(rec, "图片", images_started)
         if rec is not None:
             # 实际喂进模型的张数：与平台侧 URL 数不同（抓取会失败、配置会关闭）
             rec["inbound"]["image_count"] = len(images)
         if not text and not images:
             # 有图但一张都没取到（或功能关闭）：给一句可读的回执，不进入 Agent
-            if self.image_cfg.fallback_reply:
+            if image_cfg.fallback_reply:
                 self._mark(rec, MODE_COMMAND, STATUS_OK, "图片取不到：回了占位文案")
                 await self._send_text_reply(ctx, IMAGE_REPLY, stage="reply", at=True)
                 self._out(rec, IMAGE_REPLY, at=True)
@@ -1008,7 +1037,7 @@ class Pipeline:
             # 会话锁在外、全局闸门在内（顺序理由见 ConcurrencyLimiter 的类文档）：
             # 拿着会话锁等槽位只影响同一个人的后续消息；反过来会让一个用户
             # 连发几条就占满全局槽位，把其他所有人挡在门外。
-            async with self.gate.enter(key, self.queue_wait_s):
+            async with self.gate.enter(key, queue_wait_s):
                 session_wait = int((time.monotonic() - gate_started) * 1000)
                 limiter_wait_started = time.monotonic()
                 async with self.limiter.enter():
@@ -1028,7 +1057,7 @@ class Pipeline:
                             "active": self.limiter.active,
                             "waiting": self.limiter.waiting,
                             "limit": self.limiter.limit,
-                            "queue_wait_s": float(self.queue_wait_s),
+                            "queue_wait_s": float(queue_wait_s),
                         },
                     )
                     history = self.memory.snapshot(key)
@@ -1046,7 +1075,7 @@ class Pipeline:
                     )
                     # 群聊近况：不补的话，被点名时它不知道群里刚才在聊什么。
                     # 只在群聊、只取最近几分钟——几小时前的是噪声。
-                    context_block = self._group_context(ctx)
+                    context_block = self._group_context(ctx, ambient_cfg=ambient_cfg)
                     self._fill_context(rec, history, style_block, memory_block, context_block)
                     routes = self._routes(ctx)
                     route = routes[0]
@@ -1081,7 +1110,7 @@ class Pipeline:
                             "mode": "answer",
                         },
                     )
-                    sticker_menu = await self._sticker_menu(ctx) if not speak else None
+                    sticker_menu = await self._sticker_menu(ctx, snap=snap) if not speak else None
                     agent_started = time.monotonic()
                     result, route = await self._run_agent(
                         routes,
@@ -1096,6 +1125,8 @@ class Pipeline:
                         group_memory=memory_block,
                         group_context=context_block,
                         speak=speak,
+                        behavior_cfg=snap,
+                        voice_ok=tts_on if snap is not None else None,
                         trace=_trace_sink(rec),
                     )
                     self._stage(rec, "Agent", agent_started)
@@ -1114,8 +1145,8 @@ class Pipeline:
 
                     # 回复里的插图（MCP 常直接返回图片链接）：文字走文本分片，图走富媒体
                     before = raw_answer
-                    if self.reply_cfg.max_images > 0:
-                        answer, reply_images = extract_images(raw_answer, self.reply_cfg.max_images)
+                    if reply_cfg.max_images > 0:
+                        answer, reply_images = extract_images(raw_answer, reply_cfg.max_images)
                     else:
                         # 关闭出图也要剥链接：裸 URL 发进群谁也点不开
                         answer, reply_images = strip_image_urls(raw_answer), []
@@ -1129,18 +1160,18 @@ class Pipeline:
                         _note_step(rec, "剥表情标记", before, answer, note=f"token={sticker_token}")
                     before = answer
                     answer, model_asked = extract_voice_flag(answer)
-                    want_voice = want_voice or model_asked
+                    want_voice = (want_voice or model_asked) and tts_on
                     if model_asked:
                         _note_step(rec, "剥语音标记", before, answer, note="模型要求语音")
                     before = answer
-                    answer, buttons = extract_choices(answer, self.reply_cfg.button_max)
+                    answer, buttons = extract_choices(answer, reply_cfg.button_max)
                     if buttons:
                         _note_step(rec, "剥按钮", before, answer, buttons=len(buttons))
                     before = answer
                     answer = _strip_leading_narration(answer)
                     if before != answer:
                         _note_step(rec, "剥开头旁白", before, answer)
-                    if buttons and not self.reply_cfg.buttons_enabled:
+                    if buttons and not reply_cfg.buttons_enabled:
                         log.info(f"buttons disabled by config, dropped count={len(buttons)}")
                         event(
                             rec,
@@ -1162,9 +1193,9 @@ class Pipeline:
                             level=LEVEL_DEBUG,
                             data={"text": CHOICES_PROMPT},
                         )
-                    button_rows = build_button_rows(buttons, self.reply_cfg.button_columns)
+                    button_rows = build_button_rows(buttons, reply_cfg.button_columns)
                     # 空行即消息边界：首个空行前一条、其余一条（段内再按长度限额）
-                    chunks = split_paragraphs(answer, self.reply_cfg.max_chars)
+                    chunks = split_paragraphs(answer, reply_cfg.max_chars)
                     event(
                         rec,
                         "post",
@@ -1172,8 +1203,8 @@ class Pipeline:
                         summary=f"分 {len(chunks)} 条 · 共 {sum(len(chunk) for chunk in chunks)} 字",
                         data={
                             "chunks": [{"chars": len(chunk), "preview": clip(chunk, 200)} for chunk in chunks],
-                            "max_chars": int(self.reply_cfg.max_chars),
-                            "interval_s": float(self.reply_cfg.chunk_interval_s),
+                            "max_chars": int(reply_cfg.max_chars),
+                            "interval_s": float(reply_cfg.chunk_interval_s),
                         },
                     )
                     can_sticker = bool(sticker_menu and sticker_token and not reply_images and not want_voice)
@@ -1181,7 +1212,7 @@ class Pipeline:
                     send_started = time.monotonic()
                     # 没内容就不发：模型空回复、清洗后为空都直接沉默，不补一句"我不知道"
                     if not chunks and not reply_images and can_sticker:
-                        sticker = await self._send_sticker(ctx, sticker_token, result, only=True, rec=rec)
+                        sticker = await self._send_sticker(ctx, sticker_token, result, only=True, rec=rec, snap=snap)
                     # 诊断用：清洗后仍以空白/控制字符开头的分片，会在 QQ 里表现成「开头多一行」
                     for chunk in chunks:
                         if chunk and (chunk[0].isspace() or ord(chunk[0]) < 0x20):
@@ -1189,7 +1220,7 @@ class Pipeline:
                     # 图片与按钮挂不到语音消息上，有它们时仍发文字。
                     voice_only = False
                     if want_voice and answer and not reply_images and not buttons and sticker is None:
-                        voice_only = await self._send_voice(ctx, answer, log, rec)
+                        voice_only = await self._send_voice(ctx, answer, log, rec, params=tts_params, tts_on=tts_on)
                     if voice_only:
                         sent = 0
                     else:
@@ -1197,15 +1228,15 @@ class Pipeline:
                             self.channel,
                             ctx,
                             chunks,
-                            self.reply_cfg.chunk_interval_s,
+                            reply_cfg.chunk_interval_s,
                             buttons=button_rows,
                             at=True,  # 拆成多条时只有第一条 @ 提问者
                             # 第 2 条及之后尝试发成普通消息（群开了主动发言时生效）
-                            proactive_followups=self.reply_cfg.proactive_followups,
-                            on_sent=_send_listener(rec, self.reply_cfg.proactive_followups),
+                            proactive_followups=reply_cfg.proactive_followups,
+                            on_sent=_send_listener(rec, reply_cfg.proactive_followups),
                         )
                     if can_sticker and chunks and answer and sent == len(chunks):
-                        sticker = await self._send_sticker(ctx, sticker_token, result, only=False, rec=rec)
+                        sticker = await self._send_sticker(ctx, sticker_token, result, only=False, rec=rec, snap=snap)
                     # 以整轮回复为单位更新连发状态，正文分片不能提前清零。
                     if voice_only or (sent and sticker is None):
                         await self._mark_sticker_text(ctx)
@@ -1238,7 +1269,7 @@ class Pipeline:
                     else:
                         remembered = answer or raw_answer
                     self.memory.append(key, _memory_text(text, len(images)), remembered)
-                    self._remember_own_speech(ctx, remembered)
+                    self._remember_own_speech(ctx, remembered, ambient_cfg=ambient_cfg)
                     memory_user = _memory_text(text, len(images))
                     event(
                         rec,
@@ -1264,7 +1295,7 @@ class Pipeline:
 
             # 文字已发、但语音还没发（有图片/按钮，或合成失败过）：这里再补一条。
             if want_voice and not voice_only:
-                await self._send_voice(ctx, answer, log, rec)
+                await self._send_voice(ctx, answer, log, rec, params=tts_params, tts_on=tts_on)
 
             # 出图放在**两道闸之外**：卡片图由服务端按需渲染、耗时可达十几秒，
             # 占着会话锁会堵住同会话的下一条消息。此刻文字已发、记忆已落盘，只差图。
@@ -1374,6 +1405,9 @@ class Pipeline:
             note = f"未开口：{decision.reason} · 评的是「{clip(decision.focus_text, 40)}」"
             if detail.get("observe_only"):
                 note += "（observe_only：只判定不发言）"
+            observing = detail.get("observing")
+            if isinstance(observing, dict) and observing.get("target"):
+                note += f"（观察期暂停：{observing.get('seen', 0)}/{observing['target']}）"
             if judge:
                 note += f"（判官：{judge.get('label') or '—'}）"
             self._mark(rec, MODE_SKIP, STATUS_SKIPPED, note)
@@ -1476,12 +1510,21 @@ class Pipeline:
         key = f"ambient:{ctx.channel_id or ctx.session_key}"
         log = get_logger(key, stage="ambient")
         started = time.monotonic()
-        cfg = self._ambient_for(ctx)
+        snap = self._group_snap(ctx)
+        cfg = snap.ambient if snap is not None else self._ambient_for(ctx)
+        image_cfg = snap.images if snap is not None else self.image_cfg
+        tts_on = (snap.tts.enabled and self.tts is not None) if snap is not None else (self.tts is not None)
+        tts_params = self._tts_params(snap)
+        voice_prob = (
+            max(0.0, min(1.0, float(snap.tts.proactive_voice_prob)))
+            if snap is not None
+            else self.voice_prob
+        )
         budget = max(1.0, float(cfg.budget_s))
 
         # 先看图再说话：群里大半消息是图，不看图就只能接着字面胡说。
         # 抓图也算在接话预算里——超时的图不值得让整句话赶不上时机。
-        images = await self._ambient_images(ctx, log)
+        images = await self._ambient_images(ctx, log, cfg=cfg, image_cfg=image_cfg)
         focus, trailing = _join_focus(decision, transcript)
         prompt = build_join_prompt(
             format_transcript(transcript, now=time.monotonic()),
@@ -1535,7 +1578,7 @@ class Pipeline:
         )
         agent_started = time.monotonic()
         try:
-            sticker_menu = await asyncio.wait_for(self._sticker_menu(ctx, ambient=True), timeout=remaining)
+            sticker_menu = await asyncio.wait_for(self._sticker_menu(ctx, ambient=True, snap=snap), timeout=remaining)
             remaining -= time.monotonic() - agent_started
             event(
                 rec,
@@ -1559,6 +1602,8 @@ class Pipeline:
                     mode="join",
                     # 主动接话比问答更吃「像不像这个群的人」，风格块同样注入
                     style=style_block,
+                    behavior_cfg=snap,
+                    voice_ok=tts_on if snap is not None else None,
                     trace=_trace_sink(rec),
                 ),
                 timeout=remaining,
@@ -1623,7 +1668,7 @@ class Pipeline:
         if before != answer:
             _note_step(rec, "剥角色前缀", before, answer)
         if sticker_menu and sticker_token and not answer and not reply_images and not model_asked:
-            sticker = await self._send_sticker(ctx, sticker_token, result, only=True, ambient=True, rec=rec)
+            sticker = await self._send_sticker(ctx, sticker_token, result, only=True, ambient=True, rec=rec, snap=snap)
             if sticker is not None:
                 self._out(rec, "", sticker=sticker)
                 return STICKER_ONLY_TEXT
@@ -1677,12 +1722,12 @@ class Pipeline:
             return
         # 主动接话按概率改成语音；发语音就不再补文字（同一句话说两遍很吵）
         if (
-            self.voice_prob > 0
-            and self.tts is not None
+            voice_prob > 0
+            and tts_on
             and ctx.channel == "group"
-            and random.random() < self.voice_prob
+            and random.random() < voice_prob
         ):
-            if await self._send_voice(ctx, answer, log, rec):
+            if await self._send_voice(ctx, answer, log, rec, params=tts_params, tts_on=tts_on):
                 await self._mark_sticker_text(ctx)
                 if rec is not None:
                     rec["outbound"]["voice_only"] = True
@@ -1723,8 +1768,33 @@ class Pipeline:
             return ""
         return _repeat_of_self(text, buffer.recent_self(group_id, window_s=_REPEAT_WINDOW_S))
 
+    def _group_snap(self, ctx: RequestContext) -> BehaviorConfig | None:
+        """一次处理开始时读取该群完整配置快照；非群聊或未启用分群配置返回 ``None``。"""
+        if self._group_cfg_of is None or ctx.channel != "group" or not ctx.channel_id:
+            return None
+        try:
+            return self._group_cfg_of(ctx.channel_id)
+        except Exception:  # 覆盖文件损坏、并发写盘等
+            return None
+
+    @staticmethod
+    def _tts_params(snap: BehaviorConfig | None) -> TTSParams | None:
+        if snap is None:
+            return None
+        tts = snap.tts
+        return TTSParams(
+            voice_id=tts.voice_id,
+            voice_source=tts.voice_source,
+            language=tts.language,
+            speed=tts.speed,
+            max_chars=tts.max_chars,
+        )
+
     def _ambient_for(self, ctx: RequestContext) -> AmbientConfig:
         """该群生效的接话参数；解析失败退回全局值，主链路不能因此出错。"""
+        snap = self._group_snap(ctx)
+        if snap is not None:
+            return snap.ambient
         if self._ambient_cfg_of is None:
             return self.ambient_cfg
         try:
@@ -1732,7 +1802,9 @@ class Pipeline:
         except Exception:  # 覆盖文件损坏、并发写盘等
             return self.ambient_cfg
 
-    def _group_context(self, ctx: RequestContext) -> str | None:
+    def _group_context(
+        self, ctx: RequestContext, *, ambient_cfg: AmbientConfig | None = None
+    ) -> str | None:
         """该群最近几分钟的聊天记录，包成 system 块（私聊返回 None）。
 
         三条边界：
@@ -1744,7 +1816,7 @@ class Pipeline:
         """
         if self.ambient_buffer is None or ctx.channel != "group" or not ctx.channel_id:
             return None
-        cfg = self._ambient_for(ctx)
+        cfg = ambient_cfg or self._ambient_for(ctx)
         entries = self.ambient_buffer.recent_within(
             ctx.channel_id,
             window_s=float(cfg.context_window_s),
@@ -1757,7 +1829,9 @@ class Pipeline:
         transcript = format_transcript(entries, max_chars=int(cfg.context_chars))
         return build_group_context(transcript) or None
 
-    def _remember_own_speech(self, ctx: RequestContext, text: str) -> None:
+    def _remember_own_speech(
+        self, ctx: RequestContext, text: str, *, ambient_cfg: AmbientConfig | None = None
+    ) -> None:
         """把这次回复记进该群的旁听缓冲（仅群聊、失败静默）。
 
         为什么主链路也要记：机器人经 @/叫名字主链路说过的话，用户的回答走旁听。
@@ -1765,7 +1839,7 @@ class Pipeline:
         """
         if self.ambient_buffer is None or ctx.channel != "group" or not ctx.channel_id:
             return
-        name = self._ambient_for(ctx).names
+        name = (ambient_cfg or self._ambient_for(ctx)).names
         name = name[0] if name else "阿米娅"
         try:
             self.ambient_buffer.push_self(ctx.channel_id, text, name=name)
@@ -1848,7 +1922,17 @@ class Pipeline:
 
         arg = text.strip()[len(CMD_MEMORY) :].strip().lower()
         if arg in _RESET_ARGS:
-            if self.groupkb.reset_admin_only and not ctx.is_admin:
+            snap = self._group_snap(ctx)
+            admin_only = (
+                snap.groupkb.reset_admin_only
+                if snap is not None
+                else (
+                    self.groupkb.reset_admin_only_for(ctx.channel_id)
+                    if hasattr(self.groupkb, "reset_admin_only_for")
+                    else self.groupkb.reset_admin_only
+                )
+            )
+            if admin_only and not ctx.is_admin:
                 log.info(f"command=memory reset denied group={ctx.channel_id} user={ctx.user_id}")
                 await self._send_text_reply(ctx, MEMORY_ADMIN_REPLY, stage="reply", at=True)
                 self._out(rec, MEMORY_ADMIN_REPLY, at=True)
@@ -1872,12 +1956,15 @@ class Pipeline:
     # ---------- 内部 ----------
 
     async def _sticker_menu(
-        self, ctx: RequestContext, *, ambient: bool = False
+        self, ctx: RequestContext, *, ambient: bool = False, snap: BehaviorConfig | None = None
     ) -> tuple[str, tuple[str, ...]] | None:
         stickers = self.stickers
         if stickers is None or ctx.channel != "group" or not ctx.channel_id:
             return None
-        if ambient and not stickers.cfg.send_allow_in_ambient:
+        allow_in_ambient = (
+            snap.stickers.send_allow_in_ambient if snap is not None else stickers.cfg.send_allow_in_ambient
+        )
+        if ambient and not allow_in_ambient:
             return None
         return await asyncio.to_thread(stickers.block, ctx.channel_id)
 
@@ -1894,6 +1981,7 @@ class Pipeline:
         only: bool,
         ambient: bool = False,
         rec: dict[str, Any] | None = None,
+        snap: BehaviorConfig | None = None,
     ) -> dict[str, Any] | None:
         stickers = self.stickers
         group = ctx.channel_id
@@ -1931,11 +2019,17 @@ class Pipeline:
         if lock is None:
             self._sticker_locks[group] = lock = asyncio.Lock()
         log = get_logger(ctx.session_key, stage="sticker.send")
+        def sticker_flags() -> tuple[bool, bool]:
+            if snap is not None:
+                return snap.stickers.send_allow_sticker_only, snap.stickers.send_allow_in_ambient
+            return stickers.cfg.send_allow_sticker_only, stickers.cfg.send_allow_in_ambient
+
         async with lock:
-            if only and not stickers.cfg.send_allow_sticker_only:
+            allow_only, allow_in_ambient = sticker_flags()
+            if only and not allow_only:
                 skip("配置禁止只发表情")
                 return None
-            if ambient and not stickers.cfg.send_allow_in_ambient:
+            if ambient and not allow_in_ambient:
                 skip("配置禁止接话发表情")
                 return None
             if not await asyncio.to_thread(stickers.allow, group):
@@ -1946,7 +2040,7 @@ class Pipeline:
                 skip("token 解析不到表情（可能未学习或已拉黑）")
                 return None
             try:
-                path = await asyncio.to_thread(stickers.send_path, sticker)
+                path = await asyncio.to_thread(stickers.send_path, sticker, group_id=group)
             except Exception as exc:  # 表情失败不影响正文
                 log.warning(f"sticker path unavailable id={sticker.id} err={type(exc).__name__}")
                 skip(f"生成发送路径失败 {type(exc).__name__}", level=LEVEL_WARN)
@@ -1961,10 +2055,10 @@ class Pipeline:
             if not await asyncio.to_thread(still_allowed, sticker.id):
                 skip("发送前复核未通过（配额/冷却/已拉黑）")
                 return None
-            if only and not stickers.cfg.send_allow_sticker_only:
+            if only and not allow_only:
                 skip("发送前复核：配置禁止只发表情")
                 return None
-            if ambient and not stickers.cfg.send_allow_in_ambient:
+            if ambient and not allow_in_ambient:
                 skip("发送前复核：配置禁止接话发表情")
                 return None
             if not await self._send(ctx, "", stage="sticker.send", sticker=path):
@@ -2030,17 +2124,23 @@ class Pipeline:
         )
 
     async def _prepare_images(
-        self, ctx: RequestContext, log, rec: dict[str, Any] | None = None
+        self,
+        ctx: RequestContext,
+        log,
+        rec: dict[str, Any] | None = None,
+        *,
+        image_cfg: ImageConfig | None = None,
     ) -> list[str]:
         """按配置抓取本轮图片；任何失败都退化为「没有图片」。
 
         引用图排在前面：用户说「看看这个」时，指的是被引用的那张，
         而 ``ImageConfig.max_images`` 是从头截断的，排在后面会被优先丢掉。
         """
+        active_img = image_cfg or self.image_cfg
         urls = list(ctx.quoted_images) + list(ctx.image_urls)
         if not urls:
             return []
-        if not self.image_cfg.enabled:
+        if not active_img.enabled:
             log.info("images disabled by config, ignored")
             event(
                 rec,
@@ -2063,7 +2163,8 @@ class Pipeline:
             )
             return []
 
-        images = await self.image_fetcher.fetch_many(urls)
+        limited_urls = urls[: max(0, int(active_img.max_images))]
+        images = await self.image_fetcher.fetch_many(limited_urls) if limited_urls else []
         if images:
             log.info(f"images ready count={len(images)} quoted={len(ctx.quoted_images)}")
         else:
@@ -2079,33 +2180,44 @@ class Pipeline:
                 "urls": short_urls(urls),
                 "fetched": len(images),
                 "quoted": len(ctx.quoted_images),
-                "max_images": int(self.image_cfg.max_images),
+                "max_images": int(active_img.max_images),
             },
         )
         return images
 
-    async def _ambient_images(self, ctx: RequestContext, log) -> list[str]:
+    async def _ambient_images(
+        self,
+        ctx: RequestContext,
+        log,
+        *,
+        cfg: AmbientConfig | None = None,
+        image_cfg: ImageConfig | None = None,
+    ) -> list[str]:
         """旁听窗口里的图（旧→新，最多 ``ambient.max_images`` 张）。
 
         和主链路只有一处不同：**并发抓**。主链路一两张图，慢一点无所谓；
         接话有硬预算，串行抓三张（每张一个 ``images.timeout_s``）会把整句话
         拖到时机之外，那还不如不看。
         """
-        if not self.image_cfg.enabled:
+        active_img = image_cfg or self.image_cfg
+        if not active_img.enabled:
             return []
         if self.image_fetcher is None or self.ambient_buffer is None:
             return []
 
-        cfg = self._ambient_for(ctx)
+        active_ambient = cfg or self._ambient_for(ctx)
+        limit = min(int(active_ambient.max_images), int(active_img.max_images))
+        if limit <= 0:
+            return []
         urls = self.ambient_buffer.recent_images(
             ctx.channel_id,
-            limit=int(cfg.max_images),
-            window=int(cfg.image_window),
+            limit=limit,
+            window=int(active_ambient.image_window),
         )
         if not urls:
             return []
 
-        timeout = max(2.0, float(self.image_cfg.timeout_s))
+        timeout = max(2.0, float(active_img.timeout_s))
         try:
             results = await asyncio.wait_for(
                 asyncio.gather(
@@ -2131,14 +2243,17 @@ class Pipeline:
         text: str,
         log: logging.LoggerAdapter,
         rec: dict[str, Any] | None = None,
+        *,
+        params: TTSParams | None = None,
+        tts_on: bool = True,
     ) -> bool:
         """把正文合成为语音补发一条；返回是否真的发出去。
 
         正文在调用这里之前已经发出去了，所以语音是**附加项**：合成失败、平台拒绝、
         发送异常都不该让用户觉得「这条回复失败了」。
         """
-        if self.tts is None:
-            event(rec, "send", "voice_skip", summary="语音未发：未配置 TTS", level=LEVEL_DEBUG)
+        if self.tts is None or not tts_on:
+            event(rec, "send", "voice_skip", summary="语音未发：未配置或已关闭 TTS", level=LEVEL_DEBUG)
             return False
 
         spoken = _speech_text(text)
@@ -2152,7 +2267,10 @@ class Pipeline:
             channel_id = f"{ctx.guild_id}:{ctx.channel_id}"
         channel = ctx.channel if channel_id and channel_id != "unknown" else "public"
         with billing_scope(channel, channel_id if channel != "public" else "", "tts"):
-            audio = await self.tts.synthesize(spoken)
+            if params is not None:
+                audio = await self.tts.synthesize(spoken, params=params)
+            else:
+                audio = await self.tts.synthesize(spoken)
         if not audio:
             log.info(f"voice skipped reason=tts_empty chars={len(spoken)}")
             if rec is not None:

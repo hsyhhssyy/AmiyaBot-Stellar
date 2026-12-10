@@ -2574,3 +2574,143 @@ async def test_watcher_records_blocked_message_without_joining() -> None:
     assert calls == []
     assert buffer.recent("g1")[-1].blocked is True
     assert buffer.recent("g1")[-1].ctx.text == "H12-4 掉什么材料啊"
+
+
+# ---------------------------------------------------------------------------
+# #4 分群观察期暂停主动发言 与 #6 分群接话信号动态分值
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_watcher_observation_period_pauses_ambient_and_auto_resumes(work_dir: Any) -> None:
+    """观察期内暂停 join / reply_to_me，满阈值后自动放行；observe_only=True 仍最高优先。"""
+    import time
+
+    from stellar.conversation.ambient import AmbientStore
+
+    clock = FakeClock(time.monotonic())
+    cfg = AmbientConfig(
+        observe_only=False,
+        observe_min_messages=3,
+        quiet_gap_s=0.0,
+        join_confidence=0.1,
+        cold_window_s=100_000.0,
+        dir=str(work_dir / "ambient"),
+        persist=True,
+    )
+    store = AmbientStore(cfg.dir)
+    buffer = AmbientBuffer(cfg, clock=clock, store=store)
+    gate = ParticipationGate(cfg, clock=clock, rng=lambda: 0.0)
+    joined: list[str] = []
+
+    async def on_join(ctx, decision, transcript):
+        joined.append(ctx.text)
+        return "收到"
+
+    watcher = AmbientWatcher(buffer, gate, cfg, on_join=on_join)
+    for i in range(2):
+        clock.advance(5.0)
+        watcher.observe("g-obs", make_ctx(text=f"H12-4 掉什么材料 {i}", origin="ambient"))
+        await watcher.drain()
+    assert joined == []
+    status_mid = watcher.observe_status("g-obs")
+    assert status_mid == {"active": True, "seen": 2, "target": 3, "observe_only": False}
+
+    # 重建 watcher 模拟重启，已观测计数从磁盘恢复
+    buffer2 = AmbientBuffer(cfg, clock=clock, store=store)
+    watcher2 = AmbientWatcher(buffer2, gate, cfg, on_join=on_join)
+    clock.advance(5.0)
+    watcher2.observe("g-obs", make_ctx(text="H12-4 掉什么材料 2", origin="ambient"))
+    await watcher2.drain()
+    assert len(joined) == 1
+    assert watcher2.observe_status("g-obs") == {"active": False, "seen": 3, "target": 3, "observe_only": False}
+
+    # 手动 observe_only=True 优先级高于观察期
+    cfg_manual = AmbientConfig(
+        observe_only=True,
+        observe_min_messages=1,
+        quiet_gap_s=0.0,
+        join_confidence=0.1,
+    )
+    watcher_manual = AmbientWatcher(
+        AmbientBuffer(cfg_manual),
+        ParticipationGate(cfg_manual, clock=FakeClock(), rng=lambda: 0.0),
+        cfg_manual,
+        on_join=on_join,
+    )
+    watcher_manual.observe("g-m", make_ctx(text="H12-4 掉什么材料？", origin="ambient"))
+    await watcher_manual.drain()
+    assert len(joined) == 1
+    assert watcher_manual.observe_status("g-m")["observe_only"] is True
+
+
+def test_watcher_observation_follows_style_messages_seen() -> None:
+    """observe_follow_style=True 时复用风格已见消息数作为观察门槛。"""
+    seen_map = {"g1": 2}
+    cfg = AmbientConfig(observe_only=False, observe_follow_style=True, quiet_gap_s=0.0)
+    watcher = AmbientWatcher(
+        AmbientBuffer(cfg),
+        ParticipationGate(cfg),
+        cfg,
+        seen_of=lambda gid: seen_map.get(gid, 0),
+        style_min_of=lambda _gid: 5,
+    )
+    assert watcher.observe_status("g1") == {"active": True, "seen": 2, "target": 5, "observe_only": False}
+
+    seen_map["g1"] = 5
+    assert watcher.observe_status("g1") == {"active": False, "seen": 5, "target": 5, "observe_only": False}
+
+
+def test_gate_applies_learned_signal_scale_and_manual_override() -> None:
+    """#6: 普通 join 吃 why_question 学习分值、question_bonus_scale 与人工覆盖；不影响 addressed。"""
+    base_cfg = AmbientConfig(cold_window_s=100_000.0)
+    learned = {"g1": {"why_question": 0.1}}
+    gate = ParticipationGate(
+        base_cfg,
+        clock=FakeClock(),
+        rng=lambda: 0.0,
+        join_scores_of=lambda gid: learned.get(gid, {}),
+    )
+    details: dict[str, float] = {}
+    score, _reason = gate.score_join(
+        entry("为啥今天掉率这么低", ts=1000.0),
+        (),
+        details=details,
+        learned_scores=learned["g1"],
+    )
+    assert details["question"] == pytest.approx(0.1)
+    assert score > 0
+
+    # 多问句词同时存在时，强疑问标点不按弱学习分拉低，保留默认问句加分
+    d_multi: dict[str, float] = {}
+    gate.score_join(
+        entry("为什么这关过不去？", ts=1000.0),
+        (),
+        details=d_multi,
+        learned_scores=learned["g1"],
+    )
+    assert d_multi["question"] == pytest.approx(_QUESTION_BONUS)
+
+    # 完整 evaluate 自动通过 join_scores_of 读取学习分值并应用人工覆盖与缩放倍率
+    cfg_override = base_cfg.model_copy(
+        update={
+            "question_bonus_scale": 0.5,
+            "join_score_overrides": {"why_question": 0.24},
+            "join_confidence": 0.1,
+        }
+    )
+    d_ov: dict[str, float] = {}
+    gate.score_join(
+        entry("为啥没人打这关", ts=1000.0),
+        (),
+        details=d_ov,
+        cfg=cfg_override,
+        learned_scores=learned["g1"],
+    )
+    assert d_ov["question"] == pytest.approx(0.12)
+
+    # addressed 点名不受 why_question 负分或零分影响
+    cfg_zero = base_cfg.model_copy(update={"question_bonus_scale": 0.0, "names": ["阿米娅"]})
+    gate_zero = ParticipationGate(cfg_zero, clock=FakeClock(), rng=lambda: 0.0)
+    decision = gate_zero.evaluate("g1", [entry("阿米娅 为什么", ts=1000.0)])
+    assert decision.action == "answer" and decision.reason == "addressed"

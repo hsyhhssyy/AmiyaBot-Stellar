@@ -46,12 +46,13 @@ from stellar.integrations.billing import BillingToolSession
 from stellar.integrations.composite import CompositeToolProvider
 from stellar.integrations.gemini import GeminiClient
 from stellar.integrations.gemini_cache import DEFAULT_CACHE_PATH
+from stellar.integrations.group_tune import GroupTuningToolSession
 from stellar.integrations.llm import OpenAICompatibleClient
 from stellar.integrations.mcp import StreamableHTTPToolProvider, proxy_label
 from stellar.integrations.media import HttpImageFetcher, HttpImagePrefetcher
 from stellar.integrations.qq.channel import AmiyaBotReplyChannel
 from stellar.integrations.sticker_render import PillowStickerRenderer
-from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS
+from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS, tts_configured
 from stellar.integrations.websearch import WebToolSession
 from stellar.stickers import StickerService
 from stellar.webui import PageSource, start_console
@@ -182,9 +183,14 @@ def _build_sticker_llm(settings: Settings, billing: BillingStore | None = None) 
     return _build_llm(draft, billing=billing) if billing is not None else _build_llm(draft)
 
 
-def _build_tts(cfg: TTSConfig, billing: BillingStore | None = None) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
-    """建合成客户端；``tts.enabled=false`` 时返回 ``None``（装配与热重载共用）。"""
-    if not cfg.enabled:
+def _build_tts(
+    cfg: TTSConfig,
+    billing: BillingStore | None = None,
+    *,
+    allow_disabled: bool = False,
+) -> AmiyaTTS | ModelVerseTTS | DeepSeekTTS | None:
+    """建合成客户端；全局凭据/端点不齐全时返回 ``None``（装配与热重载共用）。"""
+    if not cfg.enabled and not (allow_disabled and tts_configured(cfg)):
         return None
     if cfg.provider == "amiya":
         return AmiyaTTS(
@@ -252,19 +258,27 @@ async def assemble(
                 f"tools={result.tool_count} instructions={'yes' if result.instructions else 'no'}"
             )
 
+    # 分群配置：``config.yaml`` 的各段是全局默认，data/group-config 只放显式覆盖。
+    # 提前创建以便工具会话与后台组件共享按群覆盖解析。
+    group_config = GroupConfigStore(group_config_root(behavior.ambient.dir), behavior)
+    if group_config.groups():
+        log.info(f"group config overrides={len(group_config.groups())} dir={group_config.root}")
+
     # 联网搜索/抓取：DeepSeek 的 /v1/tools/{search,fetch} 作为内置工具会话挂在 MCP 之后。
-    # 它们按成功请求计费（5 元/1000 次），所以默认关闭、每小时有本地配额。
+    # 全局有 api_key 时即常驻会话，是否对某一群暴露由该群的 web.enabled 决定（支持全局关、单群开）。
     web_session: WebToolSession | None = None
-    if behavior.web.enabled:
-        # 搜索是 DeepSeek 专属接口：用自己的 key，不跟主模型共用（loader 已保证非空）
+    if (behavior.web.api_key or "").strip():
         web_session = WebToolSession(
             behavior.web,
             behavior.web.api_key or "",
             billing=billing,
+            cfg_of=group_config.web_for,
         )
         if not web_session.configured:
-            log.warning("web enabled but no api key, web tools disabled")
             web_session = None
+    if behavior.web.enabled:
+        if web_session is None:
+            log.warning("web enabled but no api key, web tools disabled")
         else:
             log.info(
                 f"web tools on base={behavior.web.base_url} count={behavior.web.count} "
@@ -278,14 +292,16 @@ async def assemble(
                 f"cache={behavior.web.cache_ttl_s:g}s "
                 f"cap={behavior.web.max_searches_per_turn}/{behavior.web.max_fetches_per_turn}"
             )
+    elif web_session is not None:
+        log.info("web tools global off (ready for per-group override)")
     else:
         log.info("web tools off (web.enabled=false)")
 
-    provider = CompositeToolProvider(mcp_provider, [web_session] if web_session else [])
+    extras: list[Any] = [web_session] if web_session else []
     if billing is not None:
-        provider.replace_extras([
-            *provider.extras, BillingToolSession(billing, lambda: behavior.system.allow_expense_query),
-        ])
+        extras.append(BillingToolSession(billing, lambda: behavior.system.allow_expense_query))
+    extras.append(GroupTuningToolSession(group_config))
+    provider = CompositeToolProvider(mcp_provider, extras)
 
     # 对话模型来自「生效组合」的 chat；默认模型（llm 段）不跟着变，它是所有链的最后一档。
     default_llm_cfg = settings.default_llm()
@@ -303,10 +319,14 @@ async def assemble(
     elif behavior.images.enabled:
         # 主模型原生支持图像，不另配视觉模型
         log.info("images enabled, main model handles vision")
-    # 语音合成：默认关。开启后模型才知道 `[[语音]]` 的写法，否则那条标记没人解析。
+    # 语音合成：全局服务参数齐全时即建客户端，支持全局默认关、特定群单独开启。
     tts_cfg = behavior.tts
-    tts = _build_tts(tts_cfg, billing=billing) if billing is not None else _build_tts(tts_cfg)
-    if tts:
+    tts = (
+        _build_tts(tts_cfg, billing=billing, allow_disabled=True)
+        if billing is not None
+        else _build_tts(tts_cfg, allow_disabled=True)
+    )
+    if tts_cfg.enabled and tts:
         if tts_cfg.provider == "amiya":
             voice = f"ref={tts_cfg.ref_audio_path}"
         elif tts_cfg.provider == "modelverse":
@@ -318,10 +338,12 @@ async def assemble(
             f"max_chars={tts_cfg.max_chars} host={tts_cfg.effective_base_url} "
             f"timeout={tts_cfg.timeout_s:g}s"
         )
+    elif tts is not None:
+        log.info(f"tts global off (ready for per-group override provider={tts_cfg.provider})")
     else:
         log.info("tts off (tts.enabled=false)")
 
-    prompt = PromptBuilder(behavior, _pick_instructions(report), voice_ok=tts is not None)
+    prompt = PromptBuilder(behavior, _pick_instructions(report), voice_ok=bool(tts_cfg.enabled and tts is not None))
     images = HttpImageFetcher(behavior.images)
     prefetcher = HttpImagePrefetcher(behavior.media)
     server_timeouts = _server_timeouts(settings, web=web_session is not None)
@@ -377,6 +399,7 @@ async def assemble(
             llm=sticker_llm,
             renderer=PillowStickerRenderer(),
             fetch=images.fetch_bytes,
+            cfg_of=group_config.stickers_for,
         )
         await stickers.start()
     log.info(
@@ -410,9 +433,9 @@ async def assemble(
                 for group, chain in bindings.items()
             )
         )
-    # 群风格适应（只学「怎么说」）。采样与旁听共用接收通路：
+    # 群风格适应（只学「怎么说」与每群接话分值）。采样与旁听共用接收通路：
     # ambient.enabled=false 时只有被点名的消息能进样本。
-    style = StyleLearner(behavior.style, llm=llm)
+    style = StyleLearner(behavior.style, llm=llm, cfg_of=group_config.style_for)
     log.info(
         f"style adapt={'on' if behavior.style.enabled else 'off'} "
         f"observe={behavior.style.min_messages} full={behavior.style.full_after_messages} "
@@ -420,7 +443,7 @@ async def assemble(
         f"block_max={behavior.style.block_max_chars} dir={behavior.style.dir or '-'}"
     )
     # 群记忆（记「说过什么」）。与风格共用接收通路。
-    groupkb = GroupKnowledge(behavior.groupkb, llm=llm)
+    groupkb = GroupKnowledge(behavior.groupkb, llm=llm, cfg_of=group_config.groupkb_for)
     log.info(
         f"groupkb {'on' if behavior.groupkb.enabled else 'off'} "
         f"observe={behavior.groupkb.min_messages} every={behavior.groupkb.distill_every} "
@@ -431,6 +454,7 @@ async def assemble(
     memory = SessionMemory(
         behavior.memory,
         store=SessionStore(behavior.memory.dir) if behavior.memory.persist else None,
+        cfg_of=group_config.memory_for,
     )
     log.info(
         f"session persist={'on' if behavior.memory.persist else 'off'} "
@@ -449,7 +473,7 @@ async def assemble(
     )
     # 按钮票据：Pipeline 签发（回复里带了按钮），网关校验（按钮被点）。
     # 必须是同一个实例——两份表各记各的，过期判定就形同虚设。
-    tickets = ButtonTicketStore(behavior.reply)
+    tickets = ButtonTicketStore(behavior.reply, cfg_of=group_config.reply_for)
     channel = AmiyaBotReplyChannel(behavior.reply, settings.secrets.qq_appid)
     # 旁听链路：buffer 存「刚才大家在聊什么」，gate 判「这轮该不该开口」，
     # watcher 用 debounce 把判定压到每个话轮一次；observe_only 时只记 would_join。
@@ -459,18 +483,17 @@ async def assemble(
         behavior.ambient,
         store=AmbientStore(behavior.ambient.dir) if behavior.ambient.persist else None,
     )
-    # 分群接话配置：``config.yaml`` 的 ambient 段是默认值，data/group-config 只放
-    # 显式覆盖。运行期与配置台共用一个实例，配置台写盘后机器人下一轮就用新值。
-    group_config = GroupConfigStore(group_config_root(behavior.ambient.dir), behavior.ambient)
-    if group_config.groups():
-        log.info(f"group config overrides={len(group_config.groups())} dir={group_config.root}")
     blocklist = Blocklist(block_root(behavior.ambient.dir))
     if blocklist.groups():
         log.info(
             "blocked groups="
             + ", ".join(f"{group[:8]}…/{len(blocklist.users(group))}" for group in blocklist.groups())
         )
-    participation = ParticipationGate(behavior.ambient, cfg_of=group_config.ambient_for)
+    participation = ParticipationGate(
+        behavior.ambient,
+        cfg_of=group_config.ambient_for,
+        join_scores_of=style.join_scores_for,
+    )
     # 群级控制（静默期）必须与旁听链路共用同一个实例：@ 与旁听各自记一份，
     # 「闭嘴」就只关掉一半。
     control = GroupControl()
@@ -489,6 +512,7 @@ async def assemble(
         image_cfg=behavior.images,
         ambient_cfg=behavior.ambient,
         ambient_cfg_of=group_config.ambient_for,
+        group_cfg_of=group_config.resolve,
         blocklist=blocklist,
         tickets=tickets,
         limiter=limiter,
@@ -507,6 +531,8 @@ async def assemble(
         gate=participation,
         cfg=behavior.ambient,
         cfg_of=group_config.ambient_for,
+        seen_of=lambda gid: max(ambient_buffer.observed_count(gid), style.messages_seen(gid)),
+        style_min_of=lambda gid: group_config.style_for(gid).min_messages,
         on_join=pipeline.handle_ambient,
         # 没开口的判定也要落记录：否则「为什么没接话」只能翻日志
         on_decision=pipeline.note_ambient_skip,
@@ -550,6 +576,7 @@ async def assemble(
         stickers=stickers,
         ambient_cfg_of=group_config.ambient_for,
         blocklist=blocklist,
+        group_cfg_of=group_config.resolve,
     )
 
     return AppContext(
@@ -776,21 +803,35 @@ async def _rebuild_tts(context: AppContext) -> None:
     """替换合成客户端，并同步提示词里的 ``[[语音]]`` 开关与主动语音概率。"""
     cfg = context.settings.behavior.tts
     billing = getattr(context, "billing", None)
-    tts = _build_tts(cfg, billing=billing) if billing is not None else _build_tts(cfg)
+    tts = (
+        _build_tts(cfg, billing=billing, allow_disabled=True)
+        if billing is not None
+        else _build_tts(cfg, allow_disabled=True)
+    )
     previous = context.pipeline.tts
     context.pipeline.tts = tts
     context.pipeline.voice_prob = max(0.0, min(1.0, float(cfg.proactive_voice_prob)))
-    context.prompt.set_voice_ok(tts is not None)
+    context.prompt.set_voice_ok(bool(cfg.enabled and tts is not None))
     await _close_if_possible(previous)
 
 
 async def _rebuild_web(context: AppContext) -> None:
     """替换内置搜索会话；MCP 侧不动，所以不需要重新探测。"""
     cfg = context.settings.behavior.web
-    configured = cfg.enabled and bool((cfg.api_key or "").strip())
+    configured = bool((cfg.api_key or "").strip())
     billing = getattr(context, "billing", None)
-    session = WebToolSession(cfg, cfg.api_key or "", billing=billing) if configured else None
-    kept = [item for item in context.provider.extras if isinstance(item, BillingToolSession)]
+    store = getattr(context, "group_config", None)
+    session = (
+        WebToolSession(
+            cfg,
+            cfg.api_key or "",
+            billing=billing,
+            cfg_of=store.web_for if store is not None else None,
+        )
+        if configured
+        else None
+    )
+    kept = [item for item in context.provider.extras if not isinstance(item, WebToolSession)]
     for item in context.provider.replace_extras(([session] if session else []) + kept):
         if item not in kept:
             await _close_if_possible(item)
@@ -898,6 +939,7 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
             console.attach_group_names(context.channel.group_directory(loop))
             # 分群接话配置：与运行期共用同一个 store，写盘后立即影响判定
             console.attach_group_config(context.group_config)
+            console.attach_observe_status(context.watcher.observe_status)
             console.attach_blocklist(context.blocklist)
             # 保存即生效：控制台在 HTTP 线程里写盘，热更必须投递回这个循环
             console.attach_reload(make_reloader(context, config_path, loop))

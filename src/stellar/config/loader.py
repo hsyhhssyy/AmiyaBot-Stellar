@@ -18,6 +18,7 @@ from stellar.config.models import (
     DEFAULT_CONFIG_PATH,
     EXAMPLE_CONFIG_PATH,
     FIELD_HINTS,
+    KNOWN_JOIN_SIGNALS,
     REQUIRED_FIELD_HINTS,
     AmbientConfig,
     BehaviorConfig,
@@ -293,6 +294,147 @@ def check_ambient(ambient: AmbientConfig) -> list[str]:
         invalid.append("ambient.willingness_floor：需要落在 [0, 1]")
     if ambient.budget_s <= 0:
         invalid.append("ambient.budget_s：必须 > 0")
+    if ambient.observe_min_messages < 0:
+        invalid.append("ambient.observe_min_messages：不能为负数")
+    if not 0.0 <= ambient.question_bonus_scale <= 1.5:
+        invalid.append("ambient.question_bonus_scale：需要落在 [0, 1.5]")
+    if not 0.0 < ambient.self_tune_max_step <= 1.0:
+        invalid.append("ambient.self_tune_max_step：需要落在 (0, 1]")
+    if ambient.self_tune_cooldown_s < 0:
+        invalid.append("ambient.self_tune_cooldown_s：不能为负数")
+    if ambient.self_tune_min_reporters < 1:
+        invalid.append("ambient.self_tune_min_reporters：必须 >= 1")
+    known = set(KNOWN_JOIN_SIGNALS)
+    for signal, bonus in (ambient.join_score_overrides or {}).items():
+        if signal not in known:
+            invalid.append(f"ambient.join_score_overrides：未知接话信号 {signal!r}")
+            break
+        if not 0.0 <= float(bonus) <= 0.5:
+            invalid.append(f"ambient.join_score_overrides.{signal}：需要落在 [0, 0.5]")
+            break
+    return invalid
+
+
+def check_group_behavior(behavior: BehaviorConfig, *, quiet: bool = True) -> list[str]:
+    """校验可按群覆盖的行为段落（启动期与分群配置保存共用同一套语义规则）。"""
+    invalid: list[str] = []
+
+    def warn(message: str) -> None:
+        if not quiet:
+            _log.warning(message)
+
+    if behavior.agent.max_tool_rounds < 1:
+        invalid.append("agent.max_tool_rounds：必须 >= 1")
+    if behavior.agent.total_timeout_s <= 0:
+        invalid.append("agent.total_timeout_s：必须 > 0")
+    if behavior.agent.tool_result_max_chars < 200:
+        invalid.append("agent.tool_result_max_chars：必须 >= 200")
+    if behavior.memory.max_turns < 1:
+        invalid.append("memory.max_turns：必须 >= 1")
+    if behavior.memory.max_sessions < 1:
+        invalid.append("memory.max_sessions：必须 >= 1")
+    if behavior.reply.max_chars < 200:
+        invalid.append("reply.max_chars：必须 >= 200")
+    if not 1 <= behavior.reply.button_columns <= 5:
+        invalid.append("reply.button_columns：需要落在 1–5（平台一行最多 5 个按钮）")
+    if not 1 <= behavior.reply.button_max <= 25:
+        invalid.append("reply.button_max：需要落在 1–25（平台最多 5 行 × 5 个）")
+    if behavior.reply.button_ttl_s < 0:
+        invalid.append("reply.button_ttl_s：不能为负数（0 表示不判过期）")
+    if behavior.concurrency.queue_wait_s <= 0:
+        invalid.append("concurrency.queue_wait_s：必须 > 0")
+
+    ambient = behavior.ambient
+    invalid.extend(check_ambient(ambient))
+    if ambient.join_confidence < ambient.addressed_confidence:
+        warn(
+            f"ambient.join_confidence={ambient.join_confidence} 低于 "
+            f"addressed_confidence={ambient.addressed_confidence}，主动插话会比被问时更积极"
+        )
+
+    style = behavior.style
+    if style.full_after_messages < style.min_messages:
+        invalid.append(
+            "style.full_after_messages：必须 >= style.min_messages"
+            f"（当前 {style.full_after_messages} < {style.min_messages}，没有观察期就会直接学口癖）"
+        )
+    if style.sample_messages > style.window_size:
+        invalid.append(
+            f"style.sample_messages：不能大于 style.window_size"
+            f"（当前 {style.sample_messages} > {style.window_size}，样本取不出来）"
+        )
+    if style.distill_every > style.min_messages:
+        warn(
+            f"style.distill_every={style.distill_every} 大于 style.min_messages={style.min_messages}，"
+            f"开始注入时可能还没有归纳结果（表现为「该学了却没动静」）"
+        )
+    if style.enabled and not (style.dir or "").strip():
+        invalid.append("style.dir：留给空时必须给一个可写目录（或整体关掉 style.enabled）")
+    if style.enabled and not style.blocked_words:
+        warn("style.blocked_words 为空：脏话与歧视词将不再被拦截。除非你确定这个群不需要，否则删掉这一行用内置表")
+
+    groupkb = behavior.groupkb
+    if groupkb.enabled and not (groupkb.dir or "").strip():
+        invalid.append("groupkb.dir：留给空时必须给一个可写目录（或整体关掉 groupkb.enabled）")
+    if groupkb.sample_messages > groupkb.window_size:
+        invalid.append(
+            f"groupkb.sample_messages：不能大于 groupkb.window_size"
+            f"（当前 {groupkb.sample_messages} > {groupkb.window_size}，样本取不出来）"
+        )
+    if groupkb.distill_every < groupkb.min_messages:
+        warn(
+            f"groupkb.distill_every={groupkb.distill_every} 小于 groupkb.min_messages="
+            f"{groupkb.min_messages}，会长期等群静默（idle_gap_s）才归纳"
+        )
+    if groupkb.distill_every > groupkb.window_size:
+        invalid.append(
+            f"groupkb.distill_every：不能大于 groupkb.window_size"
+            f"（当前 {groupkb.distill_every} > {groupkb.window_size}，窗口永远攒不满）"
+        )
+    if groupkb.enabled and not groupkb.blocked_words:
+        warn("groupkb.blocked_words 为空：脏话与歧视词会被写进群记忆。除非你确定这个群不需要，否则删掉这一行用内置表")
+
+    web = behavior.web
+    if web.enabled:
+        if not (web.api_key or "").strip():
+            invalid.append(
+                "web.api_key：web.enabled=true 时必须单独填 DeepSeek key"
+                "（搜索不复用 llm.api_key，主模型不是 DeepSeek 时更不可能通用）"
+            )
+        if not _URL_PATTERN.match(web.base_url or ""):
+            invalid.append(f"web.base_url：需要 http(s)://host[:port]，当前值 {web.base_url!r}")
+        if web.timeout_s > behavior.agent.total_timeout_s:
+            warn(
+                f"web.timeout_s={web.timeout_s} 大于 agent.total_timeout_s="
+                f"{behavior.agent.total_timeout_s}，整轮超时会先掐断搜索"
+            )
+        if web.quota_per_hour == 0:
+            warn(
+                "web.quota_per_hour=0：搜索不再有本地小时配额。"
+                "该接口按成功请求计费（5 元/1000 次），确认成本可控再这样用"
+            )
+
+    tts = behavior.tts
+    if tts.enabled:
+        if tts.provider in {"deepseek", "modelverse"} and not (tts.api_key or "").strip():
+            invalid.append(
+                f"tts.api_key：tts.provider={tts.provider} 时必须填对应平台的 key"
+                "（合成不复用 llm.api_key；主模型是 Gemini / 豆包时那个 key 会直接 401）"
+            )
+        if tts.provider == "amiya" and not (tts.base_url or "").strip():
+            invalid.append("tts.base_url：provider=amiya 时必须填自建 Amiya-TTS 服务的地址（没有内置默认值）")
+        elif not _URL_PATTERN.match(tts.effective_base_url or ""):
+            invalid.append(f"tts.base_url：需要 http(s)://host[:port]，当前值 {tts.effective_base_url!r}")
+        if tts.provider == "modelverse" and not (tts.voice_id or "").strip():
+            invalid.append(
+                "tts.voice_id：provider=modelverse 时必须给音色 ID"
+                "（用 GET /v1/audio/voice/list 查预设音色，或先上传参考音登记自建音色）"
+            )
+        if tts.provider == "amiya":
+            if not (tts.ref_audio_path or "").strip():
+                invalid.append("tts.ref_audio_path：provider=amiya 时必须给参考音路径")
+            if not (tts.prompt_text or "").strip():
+                invalid.append("tts.prompt_text：provider=amiya 时必须给参考音的逐字文本，空着会合成出乱音")
     return invalid
 
 
@@ -365,128 +507,13 @@ def _cross_validate(
     # 模型配置与顶层 llm 共用同一份检查：网页保存前拿到的问题清单必须和启动期一致
     invalid.extend(check_profiles(profiles, llm))
 
-    if behavior.agent.max_tool_rounds < 1:
-        invalid.append("agent.max_tool_rounds：必须 >= 1")
-    if behavior.agent.total_timeout_s <= 0:
-        invalid.append("agent.total_timeout_s：必须 > 0")
-    if behavior.agent.tool_result_max_chars < 200:
-        invalid.append("agent.tool_result_max_chars：必须 >= 200")
-    if behavior.memory.max_turns < 1:
-        invalid.append("memory.max_turns：必须 >= 1")
-    if behavior.memory.max_sessions < 1:
-        invalid.append("memory.max_sessions：必须 >= 1")
-    if behavior.reply.max_chars < 200:
-        invalid.append("reply.max_chars：必须 >= 200")
-    if not 1 <= behavior.reply.button_columns <= 5:
-        invalid.append("reply.button_columns：需要落在 1–5（平台一行最多 5 个按钮）")
-    if not 1 <= behavior.reply.button_max <= 25:
-        invalid.append("reply.button_max：需要落在 1–25（平台最多 5 行 × 5 个）")
-    if behavior.reply.button_ttl_s < 0:
-        invalid.append("reply.button_ttl_s：不能为负数（0 表示不判过期）")
-    if behavior.concurrency.queue_wait_s <= 0:
-        invalid.append("concurrency.queue_wait_s：必须 > 0")
-
-    ambient = behavior.ambient
-    invalid.extend(check_ambient(ambient))
-    if ambient.join_confidence < ambient.addressed_confidence:
-        warn(
-            f"ambient.join_confidence={ambient.join_confidence} 低于 "
-            f"addressed_confidence={ambient.addressed_confidence}，主动插话会比被问时更积极"
-        )
+    invalid.extend(check_group_behavior(behavior, quiet=quiet))
 
     if behavior.agent.total_timeout_s <= behavior.llm.timeout_s:
         warn(
             f"agent.total_timeout_s={behavior.agent.total_timeout_s} 不大于 "
             f"llm.timeout_s={behavior.llm.timeout_s}，整轮超时会先掐断单次调用"
         )
-
-    style = behavior.style
-    if style.full_after_messages < style.min_messages:
-        invalid.append(
-            "style.full_after_messages：必须 >= style.min_messages"
-            f"（当前 {style.full_after_messages} < {style.min_messages}，没有观察期就会直接学口癖）"
-        )
-    if style.sample_messages > style.window_size:
-        invalid.append(
-            f"style.sample_messages：不能大于 style.window_size"
-            f"（当前 {style.sample_messages} > {style.window_size}，样本取不出来）"
-        )
-    if style.distill_every > style.min_messages:
-        warn(
-            f"style.distill_every={style.distill_every} 大于 style.min_messages={style.min_messages}，"
-            f"开始注入时可能还没有归纳结果（表现为「该学了却没动静」）"
-        )
-    if style.enabled and not (style.dir or "").strip():
-        invalid.append("style.dir：留给空时必须给一个可写目录（或整体关掉 style.enabled）")
-    if style.enabled and not style.blocked_words:
-        warn("style.blocked_words 为空：脏话与歧视词将不再被拦截。除非你确定这个群不需要，否则删掉这一行用内置表")
-
-    groupkb = behavior.groupkb
-    if groupkb.enabled and not (groupkb.dir or "").strip():
-        invalid.append("groupkb.dir：留给空时必须给一个可写目录（或整体关掉 groupkb.enabled）")
-    if groupkb.sample_messages > groupkb.window_size:
-        invalid.append(
-            f"groupkb.sample_messages：不能大于 groupkb.window_size"
-            f"（当前 {groupkb.sample_messages} > {groupkb.window_size}，样本取不出来）"
-        )
-    if groupkb.distill_every < groupkb.min_messages:
-        warn(
-            f"groupkb.distill_every={groupkb.distill_every} 小于 groupkb.min_messages="
-            f"{groupkb.min_messages}，会长期等群静默（idle_gap_s）才归纳"
-        )
-    if groupkb.distill_every > groupkb.window_size:
-        invalid.append(
-            f"groupkb.distill_every：不能大于 groupkb.window_size"
-            f"（当前 {groupkb.distill_every} > {groupkb.window_size}，窗口永远攒不满）"
-        )
-    if groupkb.enabled and not groupkb.blocked_words:
-        warn("groupkb.blocked_words 为空：脏话与歧视词会被写进群记忆。除非你确定这个群不需要，否则删掉这一行用内置表")
-
-    web = behavior.web
-    if web.enabled:
-        # 搜索是 DeepSeek 专属接口，与「默认模型是哪家」无关：key 必须单独给，
-        # 不回落到 llm.api_key。否则把主模型换成 Gemini 就会静默 401。
-        if not (web.api_key or "").strip():
-            invalid.append(
-                "web.api_key：web.enabled=true 时必须单独填 DeepSeek key"
-                "（搜索不复用 llm.api_key，主模型不是 DeepSeek 时更不可能通用）"
-            )
-        if not _URL_PATTERN.match(web.base_url or ""):
-            invalid.append(f"web.base_url：需要 http(s)://host[:port]，当前值 {web.base_url!r}")
-        if web.timeout_s > behavior.agent.total_timeout_s:
-            warn(
-                f"web.timeout_s={web.timeout_s} 大于 agent.total_timeout_s="
-                f"{behavior.agent.total_timeout_s}，整轮超时会先掐断搜索"
-            )
-        if web.quota_per_hour == 0:
-            warn(
-                "web.quota_per_hour=0：搜索不再有本地小时配额。"
-                "该接口按成功请求计费（5 元/1000 次），确认成本可控再这样用"
-            )
-
-    tts = behavior.tts
-    if tts.enabled:
-        # provider 走云端接口时 key 必填；自建服务不鉴权，留空是正常配置。
-        if tts.provider in {"deepseek", "modelverse"} and not (tts.api_key or "").strip():
-            invalid.append(
-                f"tts.api_key：tts.provider={tts.provider} 时必须填对应平台的 key"
-                "（合成不复用 llm.api_key；主模型是 Gemini / 豆包时那个 key 会直接 401）"
-            )
-        if tts.provider == "amiya" and not (tts.base_url or "").strip():
-            invalid.append("tts.base_url：provider=amiya 时必须填自建 Amiya-TTS 服务的地址（没有内置默认值）")
-        elif not _URL_PATTERN.match(tts.effective_base_url or ""):
-            invalid.append(f"tts.base_url：需要 http(s)://host[:port]，当前值 {tts.effective_base_url!r}")
-        if tts.provider == "modelverse":
-            if not (tts.voice_id or "").strip():
-                invalid.append(
-                    "tts.voice_id：provider=modelverse 时必须给音色 ID"
-                    "（用 GET /v1/audio/voice/list 查预设音色，或先上传参考音登记自建音色）"
-                )
-        if tts.provider == "amiya":
-            if not (tts.ref_audio_path or "").strip():
-                invalid.append("tts.ref_audio_path：provider=amiya 时必须给参考音路径")
-            if not (tts.prompt_text or "").strip():
-                invalid.append("tts.prompt_text：provider=amiya 时必须给参考音的逐字文本，空着会合成出乱音")
 
     # 配置控制台能手改全部凭据，等于一个无密码的配置后台：
     # 只要不是只绑本机，就必须带口令，否则启动直接拦下。

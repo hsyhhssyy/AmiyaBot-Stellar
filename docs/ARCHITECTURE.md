@@ -77,7 +77,7 @@ src/stellar/
 ├── config/
 │   ├── models.py        pydantic 模型：默认值、约束、界面说明（Field 的 description）
 │   ├── loader.py        只读 config.yaml，一次性汇总校验
-│   ├── groupconfig.py   分群覆盖：data/group-config 的读写与合并（全局 → 单群）
+│   ├── groupconfig.py   分群覆盖：data/group-config 多段读写、乐观锁版本与自调节状态
 │   ├── blocklist.py     分群屏蔽名单：data/group-block（ignore / drop 两档）
 │   └── reload.py        保存后的热重载：哪些字段原地生效、哪些要重启
 ├── integrations/
@@ -85,6 +85,7 @@ src/stellar/
 │   ├── gemini.py        Gemini 原生协议客户端（generateContent）
 │   ├── media.py         图片下载 → data URL、结果预热（失败不抛）
 │   ├── websearch.py     DeepSeek 搜索/抓取 → 本地工具会话（超时/重试/配额/SSRF）
+│   ├── group_tune.py    本群发言倾向自调节内置工具（0–1 抽象档位 + 群约束 + 冷却）
 │   ├── tts.py           语音合成：DeepSeek、Amiya-TTS（GPT-SoVITS）、IndexTTS-2.5
 │   ├── sticker_render.py  Pillow：表情首帧与感知指纹
 │   ├── composite.py     把内置工具会话与 MCP 会话拼成一个 ToolProvider

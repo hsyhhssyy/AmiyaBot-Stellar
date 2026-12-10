@@ -19,7 +19,7 @@ from amiyabot.adapters.tencent.qqGlobal import qq_global
 from amiyabot.adapters.tencent.qqGroup.builder import QQGroupChainBuilderOptions
 from amiyabot.builtin.message import Message
 
-from stellar.config import AmbientConfig, Blocklist, Settings
+from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, Settings
 from stellar.conversation.ambient import AmbientWatcher
 from stellar.conversation.at import downgrade_at_other_bot, has_unmatched_at_mark, mentions_other_bot
 from stellar.conversation.groupkb import GroupKnowledge
@@ -77,6 +77,7 @@ class QQBotGateway:
         stickers: StickerService | None = None,
         ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
         blocklist: Blocklist | None = None,
+        group_cfg_of: Callable[[str], BehaviorConfig] | None = None,
     ) -> None:
         self._settings = settings
         self._pipeline = pipeline
@@ -88,9 +89,9 @@ class QQBotGateway:
         # 群知识库：与风格共用「接收群消息」这条通路，但存的是「说过什么」而不是「怎么说」
         self._groupkb = groupkb
         self._stickers = stickers
-        # 分群接话参数：判定「叫名字」与「能不能旁听」都要按群取，否则改一个群
-        # 的称呼会波及所有群。
+        # 分群配置：触发判定前按群解析一次快照，并覆盖名称/前缀/熔断/按钮权限
         self._ambient_cfg_of = ambient_cfg_of
+        self._group_cfg_of = group_cfg_of
         # 分群屏蔽名单：drop 在网关直接丢弃，ignore 只进上下文、不进回复
         self._blocklist = blocklist
         # 机器人互刷熔断：平台标不出所有机器人，只能靠「同一人连续点名」认
@@ -109,6 +110,7 @@ class QQBotGateway:
         stickers: StickerService | None = None,
         ambient_cfg_of: Callable[[str], AmbientConfig] | None = None,
         blocklist: Blocklist | None = None,
+        group_cfg_of: Callable[[str], BehaviorConfig] | None = None,
     ) -> QQBotGateway:
         """装配 ``qq_global`` 适配器并注册消息处理器。"""
         gateway = cls(
@@ -121,9 +123,19 @@ class QQBotGateway:
             stickers,
             ambient_cfg_of,
             blocklist,
+            group_cfg_of=group_cfg_of,
         )
         gateway._create_bot()
         return gateway
+
+    def _snap_for(self, group_id: str) -> BehaviorConfig | None:
+        if self._group_cfg_of is None or not group_id:
+            return None
+        try:
+            return self._group_cfg_of(group_id)
+        except Exception as exc:  # 覆盖文件异常时不阻断消息处理
+            _log.debug(f"group behavior cfg failed err={type(exc).__name__}: {exc}")
+            return None
 
     @property
     def bot(self) -> AmiyaBot | None:
@@ -179,6 +191,24 @@ class QQBotGateway:
         ambient_cfg = self._settings.behavior.ambient
         appid = secrets.qq_appid
 
+        def _group_of_msg(data: Message) -> str:
+            if bool(getattr(data, "is_direct", False)) or str(getattr(data, "guild_id", "") or ""):
+                return ""
+            return str(getattr(data, "channel_openid", "") or getattr(data, "channel_id", "") or "")
+
+        def _msg_cfgs(data: Message):
+            group = _group_of_msg(data)
+            snap = self._snap_for(group) if group else None
+            if snap is not None:
+                return snap.bot, snap.ambient
+            trigger_cfg = ambient_cfg
+            if self._ambient_cfg_of is not None and group:
+                try:
+                    trigger_cfg = self._ambient_cfg_of(group)
+                except Exception as exc:  # 覆盖读失败按全局值判，判定不能停
+                    _log.debug(f"group ambient cfg failed err={type(exc).__name__}: {exc}")
+            return bot_cfg, trigger_cfg
+
         async def _trig(data: Message) -> Trigger:
             """判定触发方式，并复核「@ 的到底是不是这个机器人」。
 
@@ -200,15 +230,8 @@ class QQBotGateway:
                 # 没有 ref_msg_idx 的消息不可能「引用到我」，别白解析一遍引用块
                 if ref_id:
                     quoted_self = channel.knows_quote(ref_id, parse_quoted(data)[0])
-            group = str(getattr(data, "channel_openid", "") or "")
-            # 隐性 @ 的判定用「这个群怎么称呼它」：有的群叫兔兔，全局名字里没有
-            trigger_cfg = ambient_cfg
-            if self._ambient_cfg_of is not None and group:
-                try:
-                    trigger_cfg = self._ambient_cfg_of(group)
-                except Exception as exc:  # 覆盖读失败按全局值判，判定不能停
-                    _log.debug(f"group ambient cfg failed err={type(exc).__name__}: {exc}")
-            trigger = classify(data, bot_cfg, trigger_cfg, quoted_self=quoted_self)
+            msg_bot_cfg, trigger_cfg = _msg_cfgs(data)
+            trigger = classify(data, msg_bot_cfg, trigger_cfg, quoted_self=quoted_self)
             # 只在「有歧义」时才去查自己的 openid：
             #   A) mentions 里有别的机器人 → 框架拿它当自己
             #   B) content 里的 @ 标记比 mentions 多 → 有对象不在 mentions 里
@@ -240,6 +263,7 @@ class QQBotGateway:
                     str(getattr(data, "message_id", "") or ""),
                     addressed=trigger == TRIGGER_MENTION,
                     now=time.monotonic(),
+                    limit=msg_bot_cfg.loop_guard_limit,
                 )
                 if blocked:
                     _log.warning(
@@ -270,7 +294,8 @@ class QQBotGateway:
         @bot.on_message(check_prefix=False, allow_direct=True, verify=_verify)
         async def _on_message(data: Message):  # 框架回调，返回 None 即可
             trigger = await _trig(data)
-            context = build_context(data, bot_cfg, trigger)
+            msg_bot_cfg, _ = _msg_cfgs(data)
+            context = build_context(data, msg_bot_cfg, trigger)
             if context is None:
                 return None
 
@@ -359,6 +384,8 @@ class QQBotGateway:
                     )
 
             session_key = interaction_session_key(click)
+            snap = self._snap_for(click.channel_id) if click.channel == "group" and click.channel_id else None
+            eff_reply = snap.reply if snap is not None else reply_cfg
             # 第二道闸：平台按 permission 拦人，这里再按票据拦「别人点的」和「过期的」。
             # 判定是纯同步的，放在 ack 之前不会拖慢 3 秒窗口。
             verdict = tickets.check(session_key, click.user_id)
@@ -374,14 +401,14 @@ class QQBotGateway:
                 await _ack(ACK_OK)
                 _log.info(
                     f"interaction rejected reason=expired session={session_key} "
-                    f"ttl={reply_cfg.button_ttl_s:g}s interaction_id={click.event_id}"
+                    f"ttl={eff_reply.button_ttl_s:g}s interaction_id={click.event_id}"
                 )
                 # 不跑 Agent：脱离上下文的选项只会答非所问；但要让用户知道发生了什么
                 responder = InteractionReplyResponder(
                     data,
                     appid,
                     owner_id=click.user_id,
-                    owner_only=reply_cfg.button_owner_only,
+                    owner_only=eff_reply.button_owner_only,
                     at_id=click.user_id if click.channel == "group" else "",
                     on_sent=own_sent,
                 )
@@ -405,7 +432,7 @@ class QQBotGateway:
                     data,
                     appid,
                     owner_id=click.user_id,
-                    owner_only=reply_cfg.button_owner_only,
+                    owner_only=eff_reply.button_owner_only,
                     at_id=click.user_id if click.channel == "group" else "",
                     on_sent=own_sent,
                 ),

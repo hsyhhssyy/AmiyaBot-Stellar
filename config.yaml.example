@@ -388,6 +388,11 @@ ambient:
   enabled: true
   # 判定通过也只记一条 would_join 日志，不发言。
   observe_only: true
+  # 观察期联动：为 true 且 observe_min_messages=0 时，复用 style.min_messages 作为本群观察门槛；
+  # 观察期内照常听消息并学习风格与群记忆，只暂停普通 join 与「回我」，被 @/点名仍正常回复。
+  observe_follow_style: false
+  # 观察期最少消息数（0 = 关闭自动观察门槛；> 0 优先级高于 observe_follow_style）。
+  observe_min_messages: 0
   # 每个群保留多少条旁听消息（是否落盘见下方 persist）
   window_size: 30
   # 群静默多久才评估一次。这是「等别人说完」的物理实现，也是唯一的省钱手段：
@@ -482,6 +487,18 @@ ambient:
   # 「阿米娅这个干员强吗」是在聊角色，不会被当成在叫你。改这里请跑 tests/test_summon.py。
   # ⚠️ 它挂在 ambient 段，但与 observe_only / enabled 无关：叫名字属于被点名，不是旁听。
   names: ["阿米娅", "amiya", "兔兔"]
+  # 「为什么/为啥」学习加成缩放倍率（0 = 禁用，1.0 = 按学习分值原样生效，最大 1.5）。
+  question_bonus_scale: 1.0
+  # 手工覆盖指定信号的主动接话加分（优先级高于动态学习结果）。
+  join_score_overrides: {}
+  # 允许通过内置工具 stellar_group 在群内按 0–1 抽象档位调整本群发言倾向（默认关）。
+  self_tune_enabled: false
+  # 内置工具单次调参最大步长（0 < step <= 1.0）。
+  self_tune_max_step: 0.25
+  # 同群两次工具调参的最小冷却时间（秒）。
+  self_tune_cooldown_s: 1800
+  # 非群管理员反馈时，触发工具调参所需的最少不同群友人数（管理员直接生效）。
+  self_tune_min_reporters: 2
   # 重启后恢复旁听窗口：每群一个 JSON，存的是**原始群消息**（隐私面最大的一档）。
   # 只恢复 context_window_s 以内的条目；同群 2 秒内最多落盘一次。
   # 关掉 = 纯内存，重启后从头听（原始消息不写盘）。
@@ -542,6 +559,12 @@ style:
   # （config/models.py::DEFAULT_STYLE_BLOCKED_WORDS）。要补充就**写全表**，
   # 因为一旦显式配置就不再合并内置值。
   # blocked_words: ["傻逼", "去死", "台独", "约炮"]
+  # 随风格归纳搭便车学习每群接话信号分值（零额外 LLM 调用，仅存统计值不存原话）。
+  join_score_enabled: true
+  # 学习分值替代默认值所需的最少有效样本数。
+  join_score_min_samples: 12
+  # 单轮归纳最多抽取的信号上下文片段数。
+  join_score_max_samples_per_distill: 12
 
 # ----------------------------------------------------------------------------
 # 12. 群记忆（记说过什么：带时间、主题与要点）
@@ -611,6 +634,12 @@ groupkb:
   # （config/models.py::DEFAULT_STYLE_BLOCKED_WORDS）。要补充就**写全表**，
   # 因为一旦显式配置就不再合并内置值。
   # blocked_words: ["傻逼", "去死", "台独", "约炮"]
+  # 随风格归纳搭便车学习每群接话信号分值（零额外 LLM 调用，仅存统计值不存原话）。
+  join_score_enabled: true
+  # 学习分值替代默认值所需的最少有效样本数。
+  join_score_min_samples: 12
+  # 单轮归纳最多抽取的信号上下文片段数。
+  join_score_max_samples_per_distill: 12
 
 # ----------------------------------------------------------------------------
 # 13. 推理循环（工具轮数、整轮超时与结果回填）

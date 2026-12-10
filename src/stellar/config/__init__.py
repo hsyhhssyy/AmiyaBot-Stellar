@@ -13,17 +13,20 @@ from stellar.config.blocklist import (
 )
 from stellar.config.groupconfig import (
     GROUP_AMBIENT_FIELDS,
+    GroupConfigConflictError,
     GroupConfigError,
     GroupConfigStore,
     group_config_root,
     group_file_stem,
 )
-from stellar.config.loader import check_ambient, check_config, check_profiles, load_settings
+from stellar.config.loader import check_ambient, check_config, check_group_behavior, check_profiles, load_settings
 from stellar.config.models import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_MCP_NAME,
     EXAMPLE_CONFIG_PATH,
     FIELD_HINTS,
+    GLOBAL_ONLY_SECTIONS,
+    KNOWN_JOIN_SIGNALS,
     LLM_ROLES,
     OPTIONAL_FIELD_HINTS,
     PROVIDERS,
@@ -59,7 +62,12 @@ from stellar.config.models import (
     WebSearchConfig,
     WebUIConfig,
     fold_profiles,
+    is_global_only_field,
+    overridable_fields,
+    overridable_sections,
     provider_profile,
+    section_model,
+    tts_provider_overridable_fields,
 )
 from stellar.config.reload import ReloadPlan, apply_hot, changed_paths, paths_of
 
@@ -73,9 +81,12 @@ __all__ = [
     "DEFAULT_MCP_NAME",
     "EXAMPLE_CONFIG_PATH",
     "FIELD_HINTS",
+    "GLOBAL_ONLY_SECTIONS",
     "GROUP_AMBIENT_FIELDS",
+    "GroupConfigConflictError",
     "GroupConfigError",
     "GroupConfigStore",
+    "KNOWN_JOIN_SIGNALS",
     "group_config_root",
     "group_file_stem",
     "OPTIONAL_FIELD_HINTS",
@@ -117,9 +128,15 @@ __all__ = [
     "changed_paths",
     "check_ambient",
     "check_config",
+    "check_group_behavior",
     "check_profiles",
     "fold_profiles",
+    "is_global_only_field",
     "load_settings",
+    "overridable_fields",
+    "overridable_sections",
     "paths_of",
     "provider_profile",
+    "section_model",
+    "tts_provider_overridable_fields",
 ]

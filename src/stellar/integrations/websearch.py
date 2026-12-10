@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from stellar.config import WebSearchConfig
-from stellar.core.billing import BillingMeter, BillingStore
+from stellar.core.billing import BillingMeter, BillingStore, scope_now
 from stellar.core.contracts import WEB_TOOL_SERVER, MCPToolInfo, ToolResult
 from stellar.core.logging import get_logger
 from stellar.integrations.llm import backoff_seconds
@@ -300,6 +300,7 @@ class WebSearchClient:
         *,
         count: int | None = None,
         need_content: bool | None = None,
+        max_chars: int | None = None,
     ) -> ToolResult:
         """执行一次搜索；任何失败都变成可读文案（``is_error=True``）。"""
         text = (query or "").strip()
@@ -331,7 +332,7 @@ class WebSearchClient:
             text,
             results,
             need_content=with_content,
-            max_chars=int(self._cfg.max_result_chars),
+            max_chars=int(max_chars if max_chars is not None else self._cfg.max_result_chars),
         )
         stats = _CallStats(
             kind="search",
@@ -345,7 +346,7 @@ class WebSearchClient:
         self._cache_put(key, result)
         return result
 
-    async def fetch(self, url: str) -> ToolResult:
+    async def fetch(self, url: str, *, max_chars: int | None = None) -> ToolResult:
         """抓取一个网页并返回 Markdown 正文。"""
         ok, reason = is_fetchable_url(url)
         if not ok:
@@ -363,7 +364,11 @@ class WebSearchClient:
             return ToolResult(text=outcome.error, is_error=True)
 
         page = outcome.payload if isinstance(outcome.payload, dict) else {}
-        rendered = format_fetch(target, page, max_chars=int(self._cfg.max_fetch_chars))
+        rendered = format_fetch(
+            target,
+            page,
+            max_chars=int(max_chars if max_chars is not None else self._cfg.max_fetch_chars),
+        )
         stats = _CallStats(
             kind="fetch",
             ok=True,
@@ -667,13 +672,27 @@ class WebToolSession:
         *,
         client: WebSearchClient | None = None,
         billing: BillingStore | None = None,
+        cfg_of: Callable[[str], WebSearchConfig] | None = None,
     ) -> None:
         self._cfg = cfg
+        self._cfg_of = cfg_of
         self._client = client or WebSearchClient(cfg, api_key, billing=billing)
         # 本轮（一次 Agent 运行）的调用计数，由 CompositeToolProvider 在 open_sessions 时清零。
         # 单轮上限是「同一话题反复搜」最可靠的一道闸：提示词只能劝，计数能拦。
         self._turn_searches = 0
         self._turn_fetches = 0
+
+    def _current_cfg(self) -> WebSearchConfig:
+        """按当前会话上下文解析有效的联网配置（私聊/频道用全局，群聊支持按群覆盖）。"""
+        if self._cfg_of is None:
+            return self._cfg
+        channel, channel_id, _, _ = scope_now()
+        if channel == "group" and channel_id:
+            try:
+                return self._cfg_of(channel_id)
+            except Exception:
+                return self._cfg
+        return self._cfg
 
     @property
     def configured(self) -> bool:
@@ -686,7 +705,10 @@ class WebToolSession:
         self._turn_fetches = 0
 
     async def list_tools(self) -> list[MCPToolInfo]:
-        """暴露的工具清单（``allow_fetch=False`` 时只有搜索）。"""
+        """暴露的工具清单（当前会话 ``enabled=false`` 时不暴露；``allow_fetch=False`` 时只有搜索）。"""
+        cfg = self._current_cfg()
+        if not self.configured or not cfg.enabled:
+            return []
         tools = [
             MCPToolInfo(
                 server=self.server,
@@ -695,7 +717,7 @@ class WebToolSession:
                 input_schema=_SEARCH_SCHEMA,
             )
         ]
-        if self._cfg.allow_fetch:
+        if cfg.allow_fetch:
             tools.append(
                 MCPToolInfo(
                     server=self.server,
@@ -712,9 +734,10 @@ class WebToolSession:
         ``timeout_s`` 由 ``Agent`` 按「整轮剩余预算」传进来，比客户端自己的
         ``web.timeout_s`` 更紧时以它为准——否则一次搜索能把整轮预算吃光。
         """
-        budget = max(1.0, float(timeout_s or self._cfg.timeout_s))
+        cfg = self._current_cfg()
+        budget = max(1.0, float(timeout_s or cfg.timeout_s))
         try:
-            return await asyncio.wait_for(self._dispatch(name, arguments), timeout=budget)
+            return await asyncio.wait_for(self._dispatch(name, arguments, cfg), timeout=budget)
         except TimeoutError:
             _log.warning(f"web tool timeout name={name} budget={budget:.1f}s")
             return ToolResult(text=f"联网查询超时（{budget:g}s），这次没查成。", is_error=True)
@@ -724,11 +747,13 @@ class WebToolSession:
             _log.warning(f"web tool crashed name={name} err={type(exc).__name__}: {exc}")
             return ToolResult(text=f"联网工具执行失败（{type(exc).__name__}），这次没查成。", is_error=True)
 
-    async def _dispatch(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+    async def _dispatch(self, name: str, arguments: dict[str, Any], cfg: WebSearchConfig) -> ToolResult:
         """按工具名分发（真正的调用在这里，超时由 :meth:`call` 统一兜）。"""
+        if not cfg.enabled:
+            return ToolResult(text="当前会话未启用联网搜索。", is_error=True)
         args = dict(arguments or {})
         if name == "web_search":
-            limit = max(1, int(self._cfg.max_searches_per_turn))
+            limit = max(1, int(cfg.max_searches_per_turn))
             if self._turn_searches >= limit:
                 _log.info(f"web turn cap kind=search limit={limit}")
                 return ToolResult(
@@ -739,15 +764,18 @@ class WebToolSession:
                     is_error=True,
                 )
             self._turn_searches += 1
+            raw_count = _as_int(args.get("count"))
+            raw_content = _as_bool(args.get("need_content"))
             return await self._client.search(
                 str(args.get("query") or ""),
-                count=_as_int(args.get("count")),
-                need_content=_as_bool(args.get("need_content")),
+                count=raw_count if raw_count is not None else int(cfg.count),
+                need_content=raw_content if raw_content is not None else bool(cfg.need_content),
+                max_chars=int(cfg.max_result_chars),
             )
         if name == "web_fetch":
-            if not self._cfg.allow_fetch:
+            if not cfg.allow_fetch:
                 return ToolResult(text="网页抓取已关闭（web.allow_fetch=false），只能用搜索。", is_error=True)
-            limit = max(1, int(self._cfg.max_fetches_per_turn))
+            limit = max(1, int(cfg.max_fetches_per_turn))
             if self._turn_fetches >= limit:
                 _log.info(f"web turn cap kind=fetch limit={limit}")
                 return ToolResult(
@@ -755,7 +783,10 @@ class WebToolSession:
                     is_error=True,
                 )
             self._turn_fetches += 1
-            return await self._client.fetch(str(args.get("url") or ""))
+            return await self._client.fetch(
+                str(args.get("url") or ""),
+                max_chars=int(cfg.max_fetch_chars),
+            )
         return ToolResult(text=f"未知工具：{name}", is_error=True)
 
     async def aclose(self) -> None:

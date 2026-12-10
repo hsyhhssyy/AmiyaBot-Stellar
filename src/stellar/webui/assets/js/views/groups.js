@@ -19,6 +19,30 @@
   const ROLE_LABELS = { member: "普通成员", owner: "群主", admin: "管理员" };
   const PRESET_NONE = "";
 
+  const SELF_TUNE_LABELS = {
+    proactive_level: "主动性",
+    question_sensitivity: "问句敏感度",
+    followup_level: "连续粘性",
+  };
+  const JOIN_SIGNAL_LABELS = {
+    why_question: "为什么/为啥问句",
+  };
+
+  function cloneValue(value) {
+    if (value === undefined) return undefined;
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function observingBadge(obs) {
+    if (!obs || typeof obs !== "object") return null;
+    if (obs.observe_only) return { label: "仅观察", type: "warning" };
+    if (obs.active) return { label: `观察期 ${obs.seen || 0}/${obs.target || 0}`, type: "warning" };
+    if (Number(obs.target) > 0) {
+      return { label: `观察已满 ${obs.seen || 0}/${obs.target}`, type: "success" };
+    }
+    return null;
+  }
+
   // 单字段控件：值、是否被本群覆盖、以及「覆盖 / 恢复继承」的切换都在这一行里
   const GmField = {
     name: "GmField",
@@ -29,6 +53,32 @@
       toggleable: { type: Boolean, default: true },
     },
     emits: ["update:value", "toggle"],
+    data() {
+      return {
+        jsonDraft: "",
+        jsonError: "",
+      };
+    },
+    watch: {
+      value: {
+        immediate: true,
+        deep: true,
+        handler(val) {
+          if (this.field?.kind !== "json") return;
+          const next = JSON.stringify(val && typeof val === "object" ? val : {}, null, 2);
+          try {
+            if (this.jsonDraft && JSON.stringify(JSON.parse(this.jsonDraft)) === JSON.stringify(val ?? {})) {
+              this.jsonError = "";
+              return;
+            }
+          } catch (_) {
+            // 外部刷新时覆写本地未闭合文本
+          }
+          this.jsonDraft = next;
+          this.jsonError = "";
+        },
+      },
+    },
     computed: {
       numeric() {
         const parsed = Number(this.value);
@@ -39,6 +89,36 @@
       },
       tags() {
         return Array.isArray(this.value) ? this.value : [];
+      },
+      linesText() {
+        return Array.isArray(this.value) ? this.value.join("\n") : "";
+      },
+      selectOptions() {
+        const opts = this.field.options || [];
+        const labels = this.field.option_labels || [];
+        return opts.map((opt, idx) => ({ value: opt, label: labels[idx] || String(opt) }));
+      },
+    },
+    methods: {
+      onJsonUpdate(raw) {
+        this.jsonDraft = raw;
+        const trimmed = String(raw || "").trim();
+        if (!trimmed) {
+          this.jsonError = "";
+          this.$emit("update:value", {});
+          return;
+        }
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            this.jsonError = "需填写 JSON 对象，例如 {\"why_question\": 0.1}";
+            return;
+          }
+          this.jsonError = "";
+          this.$emit("update:value", parsed);
+        } catch (_) {
+          this.jsonError = "JSON 格式无效";
+        }
       },
     },
     template: `
@@ -58,6 +138,14 @@
           <n-switch
             v-if="field.kind === 'bool'"
             :value="Boolean(value)"
+            :disabled="!overridden && toggleable"
+            @update:value="(v) => $emit('update:value', v)"
+          />
+          <n-select
+            v-else-if="field.kind === 'select'"
+            size="small"
+            :value="value ?? null"
+            :options="selectOptions"
             :disabled="!overridden && toggleable"
             @update:value="(v) => $emit('update:value', v)"
           />
@@ -81,6 +169,26 @@
             style="width: 100%"
             @update:value="(v) => $emit('update:value', v)"
           />
+          <n-input
+            v-else-if="field.kind === 'lines'"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 5 }"
+            :value="linesText"
+            :disabled="!overridden && toggleable"
+            spellcheck="false"
+            @update:value="(v) => $emit('update:value', String(v || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean))"
+          />
+          <div v-else-if="field.kind === 'json'" class="stack" style="gap: 4px; width: 100%">
+            <n-input
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 5 }"
+              :value="jsonDraft"
+              :disabled="!overridden && toggleable"
+              spellcheck="false"
+              @update:value="onJsonUpdate"
+            />
+            <span v-if="jsonError" style="color: var(--n-color-error, #d03050); font-size: 11px">{{ jsonError }}</span>
+          </div>
           <n-input
             v-else
             :value="text"
@@ -110,8 +218,9 @@
       const manualOpenid = ref("");
       // 手填 openid 打开的群：本地先占一个位置，保存覆盖后才会出现在后端列表里
       const extraGroups = ref([]);
-      // 本群显式覆盖（与后端 overrides 同构）；空表 = 全部继承
-      const draft = ref({});
+      // 本群分段覆盖草稿（{ section: { field: value } }）；空表 = 全部继承
+      const sectionDrafts = ref({});
+      const activeSection = ref("ambient");
       // 全局默认的草稿：只用来显示与保存，不参与任何合并
       const globalDraft = ref({});
       const advancedOpen = ref(false);
@@ -129,6 +238,23 @@
       });
       const presets = computed(() => view.value?.presets || []);
       const fields = computed(() => detail.value?.ambient?.fields || view.value?.ambient?.fields || []);
+      const groupSections = computed(() => {
+        const raw = detail.value?.group_sections || view.value?.sections;
+        if (Array.isArray(raw) && raw.length) return raw;
+        return [{ id: "ambient", title: "旁听与接话", fields: fields.value }];
+      });
+      const currentSection = computed(
+        () => groupSections.value.find((sec) => sec.id === activeSection.value) || groupSections.value[0],
+      );
+      const sectionOptions = computed(() =>
+        groupSections.value.map((sec) => {
+          const cnt = Object.keys(sectionDrafts.value[sec.id] || {}).length;
+          return {
+            value: sec.id,
+            label: cnt ? `${sec.title} (${cnt})` : sec.title,
+          };
+        }),
+      );
       const isDefault = computed(() => selected.value === "");
       const editable = computed(() => Boolean(view.value?.ambient?.editable));
 
@@ -143,17 +269,57 @@
       });
 
       // 主开关之外的参数折叠起来：一屏放得下「频率」，细调才展开
-      const coreKeys = ["enabled", "observe_only", "cooldown_s", "quota_per_hour", "quota_per_day", "join_confidence"];
-      const coreFields = computed(() => fields.value.filter((field) => coreKeys.includes(field.key)));
-      const advancedFields = computed(() => fields.value.filter((field) => !coreKeys.includes(field.key)));
+      const coreKeys = [
+        "enabled",
+        "observe_only",
+        "observe_follow_style",
+        "observe_min_messages",
+        "cooldown_s",
+        "quota_per_hour",
+        "quota_per_day",
+        "join_confidence",
+      ];
+      const coreFields = computed(() => {
+        const sec = currentSection.value;
+        const list = sec?.fields || [];
+        if (sec?.id === "ambient") return list.filter((field) => coreKeys.includes(field.key));
+        return list.filter((field) => !field.advanced);
+      });
+      const advancedFields = computed(() => {
+        const sec = currentSection.value;
+        const list = sec?.fields || [];
+        if (sec?.id === "ambient") return list.filter((field) => !coreKeys.includes(field.key));
+        return list.filter((field) => Boolean(field.advanced));
+      });
+
+      const totalOverrideCount = computed(() =>
+        Object.values(sectionDrafts.value).reduce((sum, sec) => sum + Object.keys(sec || {}).length, 0),
+      );
 
       const dirtyCount = computed(() => {
-        const base = isDefault.value ? view.value?.ambient?.global || {} : detail.value?.overrides || {};
-        const current = isDefault.value ? globalDraft.value : draft.value;
-        const keys = new Set([...Object.keys(base), ...Object.keys(current)]);
+        if (isDefault.value) {
+          const base = view.value?.ambient?.global || {};
+          const current = globalDraft.value;
+          const keys = new Set([...Object.keys(base), ...Object.keys(current)]);
+          let count = 0;
+          for (const key of keys) {
+            if (JSON.stringify(base[key] ?? null) !== JSON.stringify(current[key] ?? null)) count += 1;
+          }
+          return count;
+        }
+        const baseSecs = detail.value?.section_overrides || {};
+        const currSecs = sectionDrafts.value || {};
+        const secNames = new Set([...Object.keys(baseSecs), ...Object.keys(currSecs)]);
         let count = 0;
-        for (const key of keys) {
-          if (JSON.stringify(base[key] ?? null) !== JSON.stringify(current[key] ?? null)) count += 1;
+        for (const sec of secNames) {
+          const base = baseSecs[sec] || {};
+          const curr = currSecs[sec] || {};
+          const keys = new Set([...Object.keys(base), ...Object.keys(curr)]);
+          for (const key of keys) {
+            const hasBase = Object.prototype.hasOwnProperty.call(base, key);
+            const hasCurr = Object.prototype.hasOwnProperty.call(curr, key);
+            if (hasBase !== hasCurr || JSON.stringify(base[key]) !== JSON.stringify(curr[key])) count += 1;
+          }
         }
         return count;
       });
@@ -165,14 +331,18 @@
         ];
       }
 
-      function valueOf(field) {
+      function valueOf(field, sectionId = currentSection.value?.id || "ambient") {
         if (isDefault.value) return globalDraft.value[field.key];
-        if (Object.prototype.hasOwnProperty.call(draft.value, field.key)) return draft.value[field.key];
-        return detail.value?.ambient?.effective?.[field.key];
+        const secDraft = sectionDrafts.value[sectionId] || {};
+        if (Object.prototype.hasOwnProperty.call(secDraft, field.key)) return secDraft[field.key];
+        const eff = detail.value?.effective_sections?.[sectionId];
+        if (eff && Object.prototype.hasOwnProperty.call(eff, field.key)) return eff[field.key];
+        if (sectionId === "ambient") return detail.value?.ambient?.effective?.[field.key];
+        return detail.value?.global_sections?.[sectionId]?.[field.key];
       }
 
-      function isOverridden(field) {
-        return Object.prototype.hasOwnProperty.call(draft.value, field.key);
+      function isOverridden(field, sectionId = currentSection.value?.id || "ambient") {
+        return Object.prototype.hasOwnProperty.call(sectionDrafts.value[sectionId] || {}, field.key);
       }
 
       async function load() {
@@ -188,7 +358,9 @@
           S.needGroupNames((data.groups || []).map((item) => item.id));
           if (!selected.value && data.groups?.length) selected.value = data.groups[0].id;
           if (isDefault.value) globalDraft.value = { ...(data.ambient?.global || {}) };
-          else if (detail.value?.group === selected.value) draft.value = { ...(detail.value?.overrides || {}) };
+          else if (detail.value?.group === selected.value) {
+            sectionDrafts.value = cloneValue(detail.value?.section_overrides || {});
+          }
           // 在群状态单独请求：不拖慢列表首屏，标记到了再染红
           loadMembership();
         } catch (err) {
@@ -226,7 +398,13 @@
             return;
           }
           detail.value = data;
-          draft.value = { ...(data.overrides || {}) };
+          const initialSections =
+            data.section_overrides && Object.keys(data.section_overrides).length
+              ? data.section_overrides
+              : data.overrides && Object.keys(data.overrides).length
+                ? { ambient: data.overrides }
+                : {};
+          sectionDrafts.value = cloneValue(initialSections);
           if (data.info?.name) S.store.groupNames[group] = data.info.name;
           error.value = "";
         } catch (err) {
@@ -243,7 +421,7 @@
       watch(selected, (id) => {
         if (!id) {
           detail.value = null;
-          draft.value = {};
+          sectionDrafts.value = {};
           globalDraft.value = { ...(view.value?.ambient?.global || {}) };
           return;
         }
@@ -263,23 +441,51 @@
         S.toast(title, "success", detailText || "");
       }
 
-      async function saveGroupAmbient() {
+      async function saveGroupConfig() {
         if (saving.value || !selected.value) return;
+        const baseSecs = detail.value?.section_overrides || {};
+        const currSecs = sectionDrafts.value || {};
+        const secNames = new Set([...Object.keys(baseSecs), ...Object.keys(currSecs)]);
+        const setPayload = {};
+        const deletePayload = {};
+        for (const sec of secNames) {
+          const base = baseSecs[sec] || {};
+          const curr = currSecs[sec] || {};
+          const keys = new Set([...Object.keys(base), ...Object.keys(curr)]);
+          for (const key of keys) {
+            const hasBase = Object.prototype.hasOwnProperty.call(base, key);
+            const hasCurr = Object.prototype.hasOwnProperty.call(curr, key);
+            if (!hasCurr && hasBase) {
+              (deletePayload[sec] = deletePayload[sec] || []).push(key);
+            } else if (hasCurr && (!hasBase || JSON.stringify(base[key]) !== JSON.stringify(curr[key]))) {
+              (setPayload[sec] = setPayload[sec] || {})[key] = curr[key];
+            }
+          }
+        }
         saving.value = true;
         try {
-          const { status, data } = await S.request("/api/groups/ambient", {
+          const { status, data } = await S.request("/api/groups/config", {
             method: "POST",
-            body: JSON.stringify({ group: selected.value, values: draft.value }),
+            body: JSON.stringify({
+              group: selected.value,
+              version: detail.value?.version ?? null,
+              set: setPayload,
+              delete: deletePayload,
+            }),
           });
           if (status === 401) return;
+          if (status === 409) {
+            S.toast("配置已被其他来源更新", "warning", "已刷新最新配置，请检查后再保存");
+            await loadDetail(selected.value);
+            return;
+          }
           if (!data.ok) return S.toast("群聊配置没保存", "error", data.message || `HTTP ${status}`);
           view.value = data.view || view.value;
-          draft.value = { ...(data.overrides || {}) };
-          if (detail.value) detail.value.overrides = { ...(data.overrides || {}) };
           await loadDetail(selected.value);
+          const count = totalOverrideCount.value;
           saveToast(
-            Object.keys(draft.value).length ? "已保存这个群的接话配置" : "已恢复全部继承",
-            `${Object.keys(draft.value).length} 项覆盖 · 立即生效`,
+            count ? "已保存这个群的配置" : "已恢复全部继承",
+            `${count} 项覆盖 · 立即生效`,
           );
         } catch (err) {
           S.toast("群聊配置没保存", "error", String(err));
@@ -323,31 +529,63 @@
         S.toast("已恢复成文件里的值", "info");
       }
 
-      function toggleField(field) {
+      function toggleField(field, sectionId = currentSection.value?.id || "ambient") {
         if (isDefault.value) return;
-        if (Object.prototype.hasOwnProperty.call(draft.value, field.key)) {
-          const next = { ...draft.value };
-          delete next[field.key];
-          draft.value = next;
+        const next = cloneValue(sectionDrafts.value || {});
+        const sec = { ...(next[sectionId] || {}) };
+        if (Object.prototype.hasOwnProperty.call(sec, field.key)) {
+          delete sec[field.key];
+          if (Object.keys(sec).length) next[sectionId] = sec;
+          else delete next[sectionId];
+          sectionDrafts.value = next;
           return;
         }
         // 单独设置时以「当前生效值」为起点：从继承值开始改，不会跳变
-        draft.value = { ...draft.value, [field.key]: detail.value?.ambient?.effective?.[field.key] ?? null };
+        const fallback =
+          detail.value?.effective_sections?.[sectionId]?.[field.key] ??
+          detail.value?.global_sections?.[sectionId]?.[field.key] ??
+          detail.value?.ambient?.effective?.[field.key] ??
+          null;
+        sec[field.key] = cloneValue(fallback);
+        next[sectionId] = sec;
+        sectionDrafts.value = next;
       }
 
-      function setField(field, value) {
+      function setField(field, value, sectionId = currentSection.value?.id || "ambient") {
         if (isDefault.value) {
           globalDraft.value = { ...globalDraft.value, [field.key]: value };
           return;
         }
-        if (!isOverridden(field)) return;
-        draft.value = { ...draft.value, [field.key]: value };
+        if (!isOverridden(field, sectionId)) return;
+        const next = cloneValue(sectionDrafts.value || {});
+        next[sectionId] = { ...(next[sectionId] || {}), [field.key]: value };
+        sectionDrafts.value = next;
       }
 
-      async function resetGroupAmbient() {
+      async function resetGroupConfig() {
         if (!selected.value) return;
-        draft.value = {};
-        await saveGroupAmbient();
+        sectionDrafts.value = {};
+        await saveGroupConfig();
+      }
+
+      async function resetSelfTune() {
+        if (saving.value || !selected.value) return;
+        saving.value = true;
+        try {
+          const { status, data } = await S.request("/api/groups/self-tune/reset", {
+            method: "POST",
+            body: JSON.stringify({ group: selected.value }),
+          });
+          if (status === 401) return;
+          if (!data.ok) return S.toast("撤销自动调节失败", "error", data.message || `HTTP ${status}`);
+          view.value = data.view || view.value;
+          await loadDetail(selected.value);
+          S.toast("已撤销自动调节", "success", "保留管理员手工覆盖，立即生效");
+        } catch (err) {
+          S.toast("撤销自动调节失败", "error", String(err));
+        } finally {
+          saving.value = false;
+        }
       }
 
       // ---------------------------------------------------------- 模型组合
@@ -566,7 +804,27 @@
         return date.toLocaleString("zh-CN", { hour12: false });
       }
 
+      const selfTune = computed(() => detail.value?.self_tune || {});
+      const selfTuneLevels = computed(() =>
+        Object.entries(selfTune.value.levels || {}).map(([key, val]) => ({
+          key,
+          label: SELF_TUNE_LABELS[key] || key,
+          value: typeof val === "number" ? val.toFixed(2) : String(val),
+        })),
+      );
+      const selfTuneHistory = computed(() => (selfTune.value.history || []).slice(-3).reverse());
+      const selfTuneCanReset = computed(() =>
+        Boolean((selfTune.value.managed_fields || []).length || (selfTune.value.history || []).length),
+      );
+
       const styleInfo = computed(() => detail.value?.style || {});
+      const joinScoreItems = computed(() =>
+        Object.entries(styleInfo.value.join_scores || {}).map(([signal, entry]) => ({
+          signal,
+          label: JOIN_SIGNAL_LABELS[signal] || signal,
+          ...entry,
+        })),
+      );
       const styleSurface = computed(() => {
         const surface = styleInfo.value.surface || {};
         const labels = {
@@ -629,12 +887,14 @@
 
       return {
         view, detail, loading, detailLoading, saving, error, query, selected, manualOpenid,
-        draft, globalDraft, advancedOpen, styleOpen,
-        groups, presets, fields, coreFields, advancedFields, filtered, isDefault, editable,
-        dirtyCount, presetOptions, valueOf, isOverridden,
+        sectionDrafts, activeSection, currentSection, sectionOptions, totalOverrideCount,
+        globalDraft, advancedOpen, styleOpen,
+        groups, presets, fields, groupSections, coreFields, advancedFields, filtered, isDefault, editable,
+        dirtyCount, presetOptions, valueOf, isOverridden, observingBadge,
+        selfTune, selfTuneLevels, selfTuneHistory, selfTuneCanReset, joinScoreItems,
         activeTab, blockInput, blockLevel, blocking, blockedUsers, blockLevelOptions, blockHint, BLOCK_LABELS,
-        load, refresh, loadMembership, selectGroup, saveGroupAmbient, saveGlobalAmbient, resetGlobalAmbient,
-        resetGroupAmbient, toggleField, setField, setPreset, setActivePreset, resetArchive,
+        load, refresh, loadMembership, selectGroup, saveGroupConfig, saveGlobalAmbient, resetGlobalAmbient,
+        resetGroupConfig, resetSelfTune, toggleField, setField, setPreset, setActivePreset, resetArchive,
         deleteGroup, addBlocked, setBlockedLevel, removeBlocked, shortUser,
         addManualGroup, avatarText, info, botState, infoTags, fmtJoined,
         styleInfo, styleSurface, styleTraits, notes, levelPercent, levelGap,
@@ -687,7 +947,13 @@
                 <div class="gm-item-row">
                   <span class="gm-item-title truncate">{{ S.groupLabel(group.id) }}</span>
                   <n-tag v-if="group.in_group === false" size="tiny" type="error" :bordered="false">已退群</n-tag>
-                  <n-tag v-else-if="group.override_count" size="tiny" :bordered="false" type="info">
+                  <n-tag
+                    v-else-if="observingBadge(group.observing)"
+                    size="tiny"
+                    :type="observingBadge(group.observing).type"
+                    :bordered="false"
+                  >{{ observingBadge(group.observing).label }}</n-tag>
+                  <n-tag v-if="group.in_group !== false && group.override_count" size="tiny" :bordered="false" type="info">
                     {{ group.override_count }}
                   </n-tag>
                 </div>
@@ -767,6 +1033,12 @@
                     <div class="mono muted" style="font-size: 11px">{{ selected }}</div>
                     <div class="row row-wrap" style="gap: 6px; margin-top: 4px">
                       <n-tag v-if="detail.in_group === false" size="tiny" type="error" :bordered="false">机器人已退群</n-tag>
+                      <n-tag
+                        v-if="observingBadge(detail.observing)"
+                        size="tiny"
+                        :type="observingBadge(detail.observing).type"
+                        :bordered="false"
+                      >{{ observingBadge(detail.observing).label }}</n-tag>
                       <n-tag v-for="tag in infoTags" :key="tag.label" size="tiny" :type="tag.type" :bordered="false">
                         {{ tag.label }}
                       </n-tag>
@@ -841,7 +1113,7 @@
               <n-tabs v-model:value="activeTab" type="line" animated pane-style="padding-top: 14px">
                 <n-tab-pane name="join">
                   <template #tab>
-                    <span>接话配置</span><n-tag v-if="dirtyCount" size="tiny" type="warning" :bordered="false" style="margin-left: 6px">{{ dirtyCount }}</n-tag>
+                    <span>分群配置</span><n-tag v-if="dirtyCount" size="tiny" type="warning" :bordered="false" style="margin-left: 6px">{{ dirtyCount }}</n-tag>
                   </template>
 
                   <div class="stack">
@@ -859,14 +1131,53 @@
                       <span class="muted" style="font-size: 11.5px">调用失败由链尾默认模型接手</span>
                     </div>
 
+                    <div v-if="groupSections.length > 1" class="row-between" style="gap: 12px; align-items: flex-end; flex-wrap: wrap">
+                      <div style="min-width: 220px; flex: 1; max-width: 360px">
+                        <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">配置段</div>
+                        <n-select
+                          v-model:value="activeSection"
+                          size="small"
+                          :options="sectionOptions"
+                        />
+                      </div>
+                      <span class="muted" style="font-size: 11.5px">共 {{ totalOverrideCount }} 项分群覆盖</span>
+                    </div>
+
                     <n-alert v-if="!editable" type="warning" :bordered="false">
                       分群配置未就绪（救援模式或没装配接话组件），现在只能看全局值。
                     </n-alert>
 
+                    <div
+                      v-if="currentSection?.id === 'ambient' && (selfTune.enabled || selfTuneCanReset)"
+                      class="surface-grid"
+                      style="padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; display: block"
+                    >
+                      <div class="row-between" style="gap: 8px; align-items: center; flex-wrap: wrap">
+                        <div class="row" style="gap: 6px; align-items: center; flex-wrap: wrap">
+                          <span style="font-weight: 600; font-size: 12.5px">工具自调节状态</span>
+                          <n-tag size="tiny" :bordered="false" :type="selfTune.enabled ? 'success' : 'default'">
+                            {{ selfTune.enabled ? '已开启' : '未开启' }}
+                          </n-tag>
+                          <n-tag v-for="item in selfTuneLevels" :key="item.key" size="tiny" :bordered="false">
+                            {{ item.label }} {{ item.value }}
+                          </n-tag>
+                        </div>
+                        <n-popconfirm v-if="selfTuneCanReset" @positive-click="resetSelfTune">
+                          <template #trigger>
+                            <n-button size="tiny" secondary type="warning" :loading="saving">撤销自动调节</n-button>
+                          </template>
+                          只清除工具写入的调节参数，保留其余手工配置？
+                        </n-popconfirm>
+                      </div>
+                      <div v-if="selfTuneHistory.length" class="muted" style="font-size: 11.5px; margin-top: 6px">
+                        最近记录：<span v-for="(entry, idx) in selfTuneHistory" :key="idx" style="margin-right: 10px">{{ entry.action || 'set' }} · {{ entry.reason || '无说明' }}</span>
+                      </div>
+                    </div>
+
                     <div class="gm-fields">
                       <gm-field
                         v-for="field in coreFields"
-                        :key="field.key"
+                        :key="currentSection.id + '.' + field.key"
                         :field="field"
                         :value="valueOf(field)"
                         :overridden="isOverridden(field)"
@@ -883,7 +1194,7 @@
                       <div v-show="advancedOpen" class="gm-fields" style="margin-top: 8px">
                         <gm-field
                           v-for="field in advancedFields"
-                          :key="field.key"
+                          :key="currentSection.id + '.' + field.key"
                           :field="field"
                           :value="valueOf(field)"
                           :overridden="isOverridden(field)"
@@ -894,16 +1205,16 @@
                     </div>
 
                     <div class="gm-tab-actions">
-                      <n-tag size="tiny" :bordered="false" :type="Object.keys(draft).length ? 'info' : 'default'">
-                        {{ Object.keys(draft).length ? Object.keys(draft).length + ' 项覆盖' : '全部继承全局' }}
+                      <n-tag size="tiny" :bordered="false" :type="totalOverrideCount ? 'info' : 'default'">
+                        {{ totalOverrideCount ? totalOverrideCount + ' 项覆盖' : '全部继承全局' }}
                       </n-tag>
-                      <n-popconfirm @positive-click="resetGroupAmbient">
+                      <n-popconfirm @positive-click="resetGroupConfig">
                         <template #trigger>
                           <n-button size="small" quaternary>恢复全部继承</n-button>
                         </template>
                         清掉这个群的全部覆盖？之后它重新跟随全局默认。
                       </n-popconfirm>
-                      <n-button type="primary" size="small" :loading="saving" :disabled="!dirtyCount || !editable" @click="saveGroupAmbient">
+                      <n-button type="primary" size="small" :loading="saving" :disabled="!dirtyCount || !editable" @click="saveGroupConfig">
                         保存本群配置
                       </n-button>
                     </div>
@@ -983,6 +1294,21 @@
                             </div>
                           </div>
                           <div v-if="!styleTraits.length" class="muted" style="font-size: 12px">还没有稳定特征：需要连续多轮出现才会进权重表。</div>
+                        </div>
+                      </div>
+
+                      <div v-if="joinScoreItems.length">
+                        <div class="gm-subhead">接话信号学习</div>
+                        <div class="surface-grid">
+                          <div v-for="item in joinScoreItems" :key="item.signal">
+                            <span class="muted" style="font-size: 11px; display: block">
+                              {{ item.label }} · 样本 {{ item.inviting_count || 0 }}/{{ item.sample_count || 0 }}
+                            </span>
+                            <span class="mono">
+                              {{ Number(item.group_bonus) >= 0 ? '+' : '' }}{{ Number(item.group_bonus || 0).toFixed(2) }}
+                              （默认 {{ Number(item.default_bonus || 0).toFixed(2) }}）
+                            </span>
+                          </div>
                         </div>
                       </div>
 

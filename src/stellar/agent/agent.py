@@ -19,9 +19,11 @@ from typing import Any
 
 from stellar.agent.prompt import PromptBuilder
 from stellar.agent.tools import ResolvedTool, ToolRegistry
-from stellar.config import AgentConfig, LLMConfig
+from stellar.config import AgentConfig, BehaviorConfig, LLMConfig
 from stellar.core import wire
 from stellar.core.contracts import (
+    BUILTIN_TOOL_SERVERS,
+    GROUP_TUNE_TOOL_SERVER,
     SYSTEM_TOOL_SERVER,
     WEB_TOOL_SERVER,
     ChatMessage,
@@ -267,6 +269,8 @@ class Agent:
         group_context: str | None = None,
         speak: bool = False,
         sticker_block: str | None = None,
+        behavior_cfg: BehaviorConfig | None = None,
+        voice_ok: bool | None = None,
         trace: TraceSink | None = None,
     ) -> AgentResult:
         """执行一轮完整的 Agent 循环。
@@ -292,8 +296,11 @@ class Agent:
             ``AgentResult``；即使工具不可用或超时也返回可读文本。
         """
         log = get_logger(session_key, stage="llm")
+        agent_cfg = behavior_cfg.agent if behavior_cfg is not None else self.cfg
+        prefetch_images = behavior_cfg.media.prefetch_images if behavior_cfg is not None else True
+        result_max_chars = int(agent_cfg.tool_result_max_chars)
         started = time.monotonic()
-        deadline = started + max(1.0, float(self.cfg.total_timeout_s))
+        deadline = started + max(1.0, float(agent_cfg.total_timeout_s))
         records: list[ToolCallRecord] = []
         rounds = 0
         # 上一轮结束时消息条数：本轮 request 事件只展开新增的那几条，避免每轮都重存一遍
@@ -304,11 +311,17 @@ class Agent:
         async with self.provider.open_sessions() as sessions:
             registry = await ToolRegistry.build(sessions, self.server_timeouts)
             tools = registry.llm_tools()
-            # kb_ok 只看「除内置 web 工具之外还有没有工具」：搜索能用不代表干员数据查得到。
-            # 两者必须分开，否则知识库挂了会让模型以为数据仍可核实（或反过来）。
+            # kb_ok 只看「除内置工具之外还有没有工具」：搜索/系统工具可用不代表知识库数据查得到。
             available = registry.servers()
-            kb_ok = bool(available - {WEB_TOOL_SERVER, SYSTEM_TOOL_SERVER})
+            original_names = {orig for _, orig in registry.describe().values()}
+            kb_ok = bool(available - BUILTIN_TOOL_SERVERS)
             web_ok = WEB_TOOL_SERVER in available
+            expense_ok = SYSTEM_TOOL_SERVER in available or "query_expenses" in original_names
+            group_tune_ok = (
+                GROUP_TUNE_TOOL_SERVER in available
+                or "get_group_speaking_profile" in original_names
+                or "set_group_speaking_profile" in original_names
+            )
             state.tools, state.servers = len(tools), sorted(available)
             state.kb_ok, state.web_ok = kb_ok, web_ok
             # 接话这一轮的提示词已经写明「你没有工具」，函数声明只会把前缀撑长：
@@ -345,9 +358,12 @@ class Agent:
                 group_memory=group_memory,
                 group_context=group_context,
                 web_ok=web_ok,
-                expense_ok=SYSTEM_TOOL_SERVER in available,
+                expense_ok=expense_ok,
+                group_tune_ok=group_tune_ok,
                 speak=speak,
                 sticker_block=sticker_block,
+                cfg=behavior_cfg,
+                voice_ok=voice_ok,
             )
             # 快照存合并后的整份提示词：控制台要看的是一整段，消息边界不是它关心的
             state.system = parts.full
@@ -376,7 +392,7 @@ class Agent:
                     "mode": mode,
                 },
             )
-            max_rounds = max(1, int(self.cfg.max_tool_rounds))
+            max_rounds = max(1, int(agent_cfg.max_tool_rounds))
             # 思考档位按场景取一次：主动接话（join）可以用 join_* 覆盖成更低档，
             # 不必和问答共用一套强度（接话只有 ambient.budget_s 的预算）。
             effort = self.llm_cfg.effort_for(mode)
@@ -581,7 +597,17 @@ class Agent:
                 # 同一轮的多个工具调用并行执行；_exec 内部已吞掉全部异常
                 outcomes = await asyncio.gather(
                     *[
-                        self._exec(registry, call, deadline, records, current_round, session_key, trace)
+                        self._exec(
+                            registry,
+                            call,
+                            deadline,
+                            records,
+                            current_round,
+                            session_key,
+                            trace,
+                            prefetch=prefetch_images,
+                            max_chars=result_max_chars,
+                        )
                         for call in response.tool_calls
                     ],
                     return_exceptions=True,
@@ -713,6 +739,9 @@ class Agent:
         current_round: int,
         session_key: str,
         trace: TraceSink | None = None,
+        *,
+        prefetch: bool = True,
+        max_chars: int | None = None,
     ) -> str:
         """执行一次工具调用，返回要回填给模型的文本（永不抛异常）。"""
         log = get_logger(session_key, stage="tool")
@@ -869,9 +898,10 @@ class Agent:
 
         # 图片预热：MCP 的卡片图是按需渲染的，现在发起就能和后面这次 LLM 生成重叠，
         # 发图时直接吃热缓存。
-        self._prefetch(raw_text)
+        if prefetch:
+            self._prefetch(raw_text)
 
-        text = self._truncate(raw_text)
+        text = self._truncate(raw_text, max_chars=max_chars)
         log.info(f"tool={call.name} server={resolved.server} ms={elapsed} ok=True chars={len(raw_text)}")
         return finish(
             text,
@@ -894,9 +924,9 @@ class Agent:
         except Exception as exc:  # 预热是锦上添花
             get_logger(stage="image").debug(f"prefetch skipped err={type(exc).__name__}: {exc}")
 
-    def _truncate(self, text: str) -> str:
+    def _truncate(self, text: str, *, max_chars: int | None = None) -> str:
         """工具结果瘦身：头 70% + 截断标记 + 尾 30%。"""
-        limit = int(self.cfg.tool_result_max_chars)
+        limit = int(self.cfg.tool_result_max_chars if max_chars is None else max_chars)
         if limit <= 0 or len(text) <= limit:
             return text
 

@@ -9,8 +9,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -46,6 +47,62 @@ QUOTED_SELF_TEXT = "（引用了你上一条消息）"
 # 判定「知识库是否可用」时必须把它排除——搜索能用不代表干员数据能查到。
 WEB_TOOL_SERVER = "web"
 SYSTEM_TOOL_SERVER = "stellar_system"
+GROUP_TUNE_TOOL_SERVER = "stellar_group"
+BUILTIN_TOOL_SERVERS: frozenset[str] = frozenset(
+    {WEB_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
+)
+
+
+@dataclass(frozen=True)
+class ToolCallContext:
+    """一次工具调用期间的当前会话上下文（禁止由模型参数越权指定群）。"""
+
+    channel: str = "public"
+    channel_id: str = ""
+    user_id: str = ""
+    is_admin: bool = False
+
+
+_TOOL_CTX: ContextVar[ToolCallContext | None] = ContextVar("tool_call_context", default=None)
+
+
+def tool_context_now() -> ToolCallContext:
+    """读取当前协程的工具调用上下文。"""
+    return _TOOL_CTX.get() or ToolCallContext()
+
+
+@contextmanager
+def tool_call_scope(
+    channel: str,
+    channel_id: str,
+    *,
+    user_id: str = "",
+    is_admin: bool = False,
+) -> Iterator[None]:
+    """在 Agent 单次运行期间绑定会话上下文。"""
+    token = _TOOL_CTX.set(
+        ToolCallContext(
+            channel=str(channel or "public"),
+            channel_id=str(channel_id or ""),
+            user_id=str(user_id or ""),
+            is_admin=bool(is_admin),
+        )
+    )
+    try:
+        yield
+    finally:
+        _TOOL_CTX.reset(token)
+
+
+@dataclass(frozen=True)
+class TTSParams:
+    """单次语音合成的可覆盖参数（留空表示使用客户端默认值）。"""
+
+    voice_id: str | None = None
+    voice_source: str | None = None
+    language: str | None = None
+    speed: float | None = None
+    max_chars: int | None = None
 
 
 @dataclass
@@ -355,7 +412,7 @@ class ReplyChannel(Protocol):
 class TTSClient(Protocol):
     """语音合成契约（实现见 ``stellar.integrations.tts``）。"""
 
-    async def synthesize(self, text: str) -> bytes | None:
+    async def synthesize(self, text: str, *, params: TTSParams | None = None) -> bytes | None:
         """把一段文字合成为 wav 字节。
 
         失败（超时、平台拒绝、网络错误）返回 ``None`` 而不是抛异常：调用方
@@ -440,11 +497,13 @@ class TraceSink(Protocol):
 
 __all__ = [
     "AT_ONLY_TEXT",
+    "BUILTIN_TOOL_SERVERS",
     "Button",
     "ChannelKind",
     "ChatMessage",
     "EffortProfile",
     "FaceEmoji",
+    "GROUP_TUNE_TOOL_SERVER",
     "ImageFetcher",
     "ImagePrefetcher",
     "InteractionResponder",
@@ -457,11 +516,14 @@ __all__ = [
     "RequestContext",
     "Role",
     "STICKER_ONLY_TEXT",
+    "SYSTEM_TOOL_SERVER",
     "ServerProbe",
     "StickerFingerprint",
     "StickerRenderer",
     "TTSClient",
+    "TTSParams",
     "ToolCall",
+    "ToolCallContext",
     "ToolProvider",
     "ToolResult",
     "ToolSession",
@@ -469,4 +531,6 @@ __all__ = [
     "TraceSink",
     "VOICE_ONLY_TEXT",
     "WEB_TOOL_SERVER",
+    "tool_call_scope",
+    "tool_context_now",
 ]

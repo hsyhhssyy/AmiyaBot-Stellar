@@ -165,9 +165,18 @@
 **冷却与配额是两种不同的东西**：配额管「一小时说几句」，冷却管「多久说一句」。
 只压配额不拉冷却，额度会在开头十几分钟被连续用光，然后长时间沉默。两个数要一起调。
 
-**按群覆盖**：上表里的闸都支持按群单独设（控制台「群聊管理」页），全局 `ambient` 是默认值；
-覆盖率只记显式改过的字段，删掉即恢复继承。**被点名豁免频率闸这条不参与覆盖**——
-哪个群都不该把「叫我一声却装死」配置出来。
+**按群覆盖与自调节**：除全局外，分群配置支持在控制台按群覆盖全部非 `global_only` 参数段；
+若开启 `ambient.self_tune_enabled`，群内还可由模型通过内置工具 `stellar_group`（`get_group_speaking_profile` /
+`set_group_speaking_profile`）读取和调节 `proactive_level` / `question_sensitivity` / `followup_level` 三组
+0–1 抽象档位。工具强绑定当前会话群（不接收跨群参数）、受步长与冷却约束，非管理员需多成员反馈一致才写入；
+**被点名豁免频率闸与自调节工具只作用于本群**两条规则由结构层锁死。
+
+**分群观察期与接话信号学习**：
+- 设 `ambient.observe_min_messages > 0` 或 `ambient.observe_follow_style: true` 时，群在累计旁听达标前仅暂停普通 `join` 与
+  「回我」，照常收集旁听缓冲、群风格与群记忆，被点名仍正常回复，满额后自动放行；手动 `observe_only: true` 优先级始终最高。
+- 开启 `style.join_score_enabled` 后，风格归纳会在同一次 LLM 调用里顺带评估 `why_question`（「为什么 / 为啥」）等信号样本的
+  接话倾向，只将衰减聚合统计存入风格档案，达到 `join_score_min_samples` 后影响普通 `score_join` 的问句加分（可用
+  `question_bonus_scale` 缩放或 `join_score_overrides` 手工覆盖）。
 
 **屏蔽用户**（控制台「群聊管理 → 用户屏蔽」）也按群配，两档语义不同：
 

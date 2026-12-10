@@ -14,7 +14,6 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from stellar.config.groupconfig import GROUP_AMBIENT_FIELD_SET
 from stellar.config.models import (
     AgentConfig,
     AmbientConfig,
@@ -36,6 +35,8 @@ from stellar.config.models import (
     TTSConfig,
     WebSearchConfig,
     WebUIConfig,
+    overridable_fields,
+    overridable_sections,
 )
 
 
@@ -180,6 +181,8 @@ AMBIENT = Section(
             "observe_only",
             "只观察不发言",
         ),
+        Field("observe_follow_style", "观察期跟随群风格"),
+        Field("observe_min_messages", "观察期消息数", kind="int", min=0, unit="条"),
         Field("window_size", "旁听窗口", kind="int", min=2, unit="条"),
         Field(
             "persist",
@@ -384,6 +387,48 @@ AMBIENT = Section(
             "names",
             "隐性 @ 名字",
             kind="tags",
+        ),
+        Field(
+            "question_bonus_scale",
+            "为什么加成倍率",
+            kind="float",
+            min=0,
+            max=1.5,
+            step=0.05,
+            advanced=True,
+        ),
+        Field(
+            "join_score_overrides",
+            "接话信号加分覆盖",
+            kind="json",
+            advanced=True,
+        ),
+        Field("self_tune_enabled", "允许工具调参", advanced=True),
+        Field(
+            "self_tune_max_step",
+            "工具调参单步上限",
+            kind="float",
+            min=0.01,
+            max=1,
+            step=0.05,
+            advanced=True,
+        ),
+        Field(
+            "self_tune_cooldown_s",
+            "工具调参冷却",
+            kind="float",
+            min=0,
+            step=60,
+            unit="秒",
+            advanced=True,
+        ),
+        Field(
+            "self_tune_min_reporters",
+            "调参最少反馈人数",
+            kind="int",
+            min=1,
+            unit="人",
+            advanced=True,
         ),
     ),
 )
@@ -767,6 +812,24 @@ STYLE = Section(
             "blocked_words",
             "硬拦截词",
             kind="lines",
+            advanced=True,
+        ),
+        Field("join_score_enabled", "学习接话信号加分"),
+        Field(
+            "join_score_min_samples",
+            "信号学习最小样本",
+            kind="int",
+            min=3,
+            unit="条",
+            advanced=True,
+        ),
+        Field(
+            "join_score_max_samples_per_distill",
+            "单轮信号抽样上限",
+            kind="int",
+            min=1,
+            max=30,
+            unit="条",
             advanced=True,
         ),
     ),
@@ -1274,27 +1337,61 @@ def describe() -> list[dict[str, Any]]:
     return payload
 
 
-def describe_group_fields() -> list[dict[str, Any]]:
-    """群聊页的接话字段表：只列**可按群覆盖**的字段。
+def _describe_group_section_fields(
+    section_id: str, section: Section | None, allowed: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """按可覆盖字段列表生成表单字段表，未在 UI 声明的新字段自动用模型元数据兜底。"""
+    model = SECTION_MODELS.get(section_id)
+    if model is None:
+        return []
+    known = {item.key: item for item in (section.fields if section is not None else ())}
+    allowed_set = set(allowed)
+    ordered_keys = [item.key for item in (section.fields if section is not None else ()) if item.key in allowed_set]
+    seen = set(ordered_keys)
+    ordered_keys.extend(key for key in allowed if key not in seen)
 
-    分组、标签与控件类型复用 ``AMBIENT`` 段；默认值仍取自 ``AmbientConfig``，
-    所以「全局默认」与「这个群覆盖」在界面上是同一套字段，只是作用域不同。
-    """
-    model = SECTION_MODELS["ambient"]
     payload: list[dict[str, Any]] = []
-    for item in AMBIENT.fields:
-        if item.key not in GROUP_AMBIENT_FIELD_SET or item.key not in model.model_fields:
+    for key in ordered_keys:
+        if key not in model.model_fields:
             continue
-        low, high = _bounds(model.model_fields[item.key])
+        item = known.get(key) or Field(key, key)
+        low, high = _bounds(model.model_fields[key])
         payload.append(
             _field_payload(
-                f"ambient.{item.key}",
+                f"{section_id}.{key}",
                 item,
-                resolved_kind("ambient", item),
+                resolved_kind(section_id, item),
                 low,
                 high,
-                _description(model, item.key),
+                _description(model, key),
             )
+        )
+    return payload
+
+
+def describe_group_fields() -> list[dict[str, Any]]:
+    """群聊页的接话字段表：只列**可按群覆盖**的 ``ambient`` 字段。"""
+    return _describe_group_section_fields("ambient", AMBIENT, tuple(overridable_fields("ambient")))
+
+
+def describe_group_sections(*, tts_provider: str = "deepseek") -> list[dict[str, Any]]:
+    """群聊页的全部分群可覆盖配置段：按 ``overridable_sections()`` 自动发现并复用面板字段元数据。"""
+    section_map: dict[str, Section] = {sec.id: sec for sec in SECTIONS}
+    section_map["ambient"] = AMBIENT
+    payload: list[dict[str, Any]] = []
+    for sec_id in overridable_sections():
+        allowed = overridable_fields(sec_id, tts_provider=tts_provider)
+        if not allowed:
+            continue
+        section = section_map.get(sec_id)
+        fields = _describe_group_section_fields(sec_id, section, allowed)
+        payload.append(
+            {
+                "id": sec_id,
+                "title": section.title if section is not None else sec_id,
+                "kicker": section.kicker if section is not None else "",
+                "fields": fields,
+            }
         )
     return payload
 
@@ -1348,6 +1445,7 @@ __all__ = [
     "Section",
     "describe",
     "describe_group_fields",
+    "describe_group_sections",
     "describe_profile_fields",
     "describe_servers",
     "field_defaults",

@@ -20,6 +20,7 @@ from typing import Any
 import httpx2
 
 from stellar.core.billing import BillingAttempt, BillingMeter, BillingStore
+from stellar.core.contracts import TTSParams
 from stellar.core.logging import get_logger
 
 _log = get_logger(stage="tts")
@@ -132,20 +133,31 @@ class DeepSeekTTS:
         self._timeout_s = max(1.0, float(timeout_s))
         self._post = poster or _post_http
 
-    async def synthesize(self, text: str) -> bytes | None:
+    async def synthesize(self, text: str, *, params: TTSParams | None = None) -> bytes | None:
         """把 ``text`` 合成为 wav 字节；任何失败都返回 ``None`` 并记一条日志。
 
         Args:
             text: 要朗读的正文（调用方已剥掉按钮/图片/语音指令行）。
+            params: 本轮可覆盖的音色与字数参数（按群配置）。
 
         Returns:
             wav 字节；空文本、超时、平台拒绝、网络失败一律 ``None``。
         """
-        body = clamp_text(text, self._max_chars)
+        max_chars = (
+            max(0, int(params.max_chars))
+            if params is not None and params.max_chars is not None
+            else self._max_chars
+        )
+        voice_id = (
+            (params.voice_id or "").strip() or self._voice_id
+            if params is not None and params.voice_id is not None
+            else self._voice_id
+        )
+        body = clamp_text(text, max_chars)
         if not body:
             return None
 
-        payload: dict[str, Any] = {"text": body, "voice_id": self._voice_id, "format": "wav"}
+        payload: dict[str, Any] = {"text": body, "voice_id": voice_id, "format": "wav"}
         headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
 
         try:
@@ -209,9 +221,14 @@ class AmiyaTTS:
         self._timeout_s = max(1.0, float(timeout_s))
         self._post = poster or _post_http
 
-    async def synthesize(self, text: str) -> bytes | None:
+    async def synthesize(self, text: str, *, params: TTSParams | None = None) -> bytes | None:
         """返回 wav 字节；空文本、超时、服务报错、非 wav 响应一律 ``None``。"""
-        body = clamp_text(text, self._max_chars)
+        max_chars = (
+            max(0, int(params.max_chars))
+            if params is not None and params.max_chars is not None
+            else self._max_chars
+        )
+        body = clamp_text(text, max_chars)
         if not body or not self._ref or not self._prompt:
             return None
 
@@ -300,19 +317,44 @@ class ModelVerseTTS:
         self._fetch = fetcher or _fetch_http
         self._sleep = sleep or asyncio.sleep
 
-    async def synthesize(self, text: str) -> bytes | None:
+    async def synthesize(self, text: str, *, params: TTSParams | None = None) -> bytes | None:
         """返回 wav 字节；空文本、缺 key/音色、超时、任务失败一律 ``None``。"""
-        body = clamp_text(text, self._max_chars)[:_MV_TEXT_LIMIT]
-        if not body or not self._api_key or not self._voice_id:
+        max_chars = (
+            max(0, int(params.max_chars))
+            if params is not None and params.max_chars is not None
+            else self._max_chars
+        )
+        voice_id = (
+            (params.voice_id or "").strip() or self._voice_id
+            if params is not None and params.voice_id is not None
+            else self._voice_id
+        )
+        source = (
+            params.voice_source
+            if params is not None and params.voice_source in {"preset", "custom"}
+            else self._source
+        )
+        language = (
+            (params.language or "").strip().upper() or self._language
+            if params is not None and params.language is not None
+            else self._language
+        )
+        speed = (
+            min(2.0, max(0.5, float(params.speed)))
+            if params is not None and params.speed is not None
+            else self._speed
+        )
+        body = clamp_text(text, max_chars)[:_MV_TEXT_LIMIT]
+        if not body or not self._api_key or not voice_id:
             return None
 
         payload: dict[str, Any] = {
             "model": _MV_MODEL,
             "input": {"text": body},
             "parameters": {
-                "voice": {"source": self._source, "voice_id": self._voice_id},
-                "language": self._language,
-                "speed": self._speed,
+                "voice": {"source": source, "voice_id": voice_id},
+                "language": language,
+                "speed": speed,
             },
         }
         try:
@@ -530,6 +572,22 @@ def _guess_mime(filename: str) -> str:
     }.get(suffix, "audio/wav")
 
 
+def tts_configured(cfg: Any) -> bool:
+    """全局 TTS 服务参数是否齐全（与 ``cfg.enabled`` 独立，支持全局关、单群开）。"""
+    provider = str(getattr(cfg, "provider", "") or "")
+    if provider == "amiya":
+        return bool(
+            (getattr(cfg, "base_url", "") or "").strip()
+            and (getattr(cfg, "ref_audio_path", "") or "").strip()
+            and (getattr(cfg, "prompt_text", "") or "").strip()
+        )
+    if provider == "modelverse":
+        return bool((getattr(cfg, "api_key", "") or "").strip() and (getattr(cfg, "voice_id", "") or "").strip())
+    if provider == "deepseek":
+        return bool((getattr(cfg, "api_key", "") or "").strip())
+    return False
+
+
 __all__ = [
     "AmiyaTTS",
     "DeepSeekTTS",
@@ -538,4 +596,5 @@ __all__ = [
     "ModelVerseVoiceError",
     "billing_chars",
     "clamp_text",
+    "tts_configured",
 ]

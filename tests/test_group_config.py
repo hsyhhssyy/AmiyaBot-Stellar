@@ -14,11 +14,16 @@ import pytest
 
 from stellar.config import (
     AmbientConfig,
+    BehaviorConfig,
+    GroupConfigConflictError,
     GroupConfigError,
     GroupConfigStore,
     group_config_root,
     group_file_stem,
+    overridable_fields,
+    overridable_sections,
 )
+from stellar.config.models import TTSConfig, WebSearchConfig
 
 
 def _store(tmp_path: Path, default: AmbientConfig | None = None) -> GroupConfigStore:
@@ -165,3 +170,107 @@ def test_hand_edited_bad_values_are_dropped(tmp_path: Path) -> None:
     store = GroupConfigStore(root, AmbientConfig())
     assert store.override("g-1") == {"quota_per_hour": 2}
     assert store.ambient_for("g-1").quota_per_hour == 2
+
+
+def test_multi_section_overrides_and_explicit_falsy_values(tmp_path: Path) -> None:
+    """支持全部可覆盖段；显式 false / 0 / "" / [] 不会被当作未配置吞掉，列表整体替换。"""
+    base = BehaviorConfig(
+        ambient=AmbientConfig(enabled=True, names=["阿米娅", "小驴"]),
+        reply=BehaviorConfig().reply.model_copy(update={"max_chars": 800, "buttons_enabled": True}),
+        web=WebSearchConfig(enabled=True, api_key="k-secret"),
+    )
+    root = tmp_path / "group-config"
+    store = GroupConfigStore(root, base)
+
+    entry = store.patch_group(
+        "g-1",
+        set_sections={
+            "ambient": {"enabled": False, "cooldown_s": 0.0, "names": []},
+            "reply": {"max_chars": 0 if False else 320, "buttons_enabled": False},
+            "style": {"enabled": False, "join_score_enabled": False},
+            "groupkb": {"enabled": False},
+        },
+    )
+    assert entry.version == 1
+
+    resolved = store.resolve("g-1")
+    assert resolved.ambient.enabled is False
+    assert resolved.ambient.cooldown_s == 0.0
+    assert resolved.ambient.names == []
+    assert resolved.reply.max_chars == 320
+    assert resolved.reply.buttons_enabled is False
+    assert resolved.style.enabled is False
+    assert resolved.style.join_score_enabled is False
+    assert resolved.groupkb.enabled is False
+    # 全局配置对象本身保持不变
+    assert base.ambient.names == ["阿米娅", "小驴"]
+
+    # 删掉字段即回到继承
+    entry2 = store.patch_group(
+        "g-1",
+        delete_fields={"ambient": ["names", "enabled"], "reply": ["buttons_enabled"]},
+        expected_version=1,
+    )
+    assert entry2.version == 2
+    resolved2 = store.resolve("g-1")
+    assert resolved2.ambient.names == ["阿米娅", "小驴"]
+    assert resolved2.ambient.enabled is True
+    assert resolved2.reply.buttons_enabled is True
+
+
+def test_auto_discovered_sections_and_global_only_guards(tmp_path: Path) -> None:
+    """global_only 段与字段一律拒收，tts 只放行当前服务商支持的字段。"""
+    secs = set(overridable_sections())
+    assert {
+        "bot",
+        "ambient",
+        "style",
+        "groupkb",
+        "stickers",
+        "web",
+        "agent",
+        "memory",
+        "concurrency",
+        "reply",
+        "images",
+        "media",
+        "tts",
+    } <= secs
+    assert "llm" not in secs and "mcp" not in secs
+    assert "api_key" not in overridable_fields("web")
+    assert "provider" not in overridable_fields("tts")
+    assert "api_key" not in overridable_fields("tts")
+
+    base = BehaviorConfig(
+        web=WebSearchConfig(enabled=False, api_key="k-web"),
+        tts=TTSConfig(enabled=False, provider="deepseek", api_key="k-tts"),
+    )
+    store = GroupConfigStore(tmp_path / "group-config", base)
+
+    # 拒绝 global_only
+    for sec, bad in (("web", {"api_key": "x"}), ("tts", {"provider": "amiya"}), ("style", {"dir": "x"})):
+        with pytest.raises(GroupConfigError):
+            store.patch_group("g-1", set_sections={sec: bad})
+
+    # tts 仅放行 deepseek 支持的字段
+    with pytest.raises(GroupConfigError):
+        store.patch_group("g-1", set_sections={"tts": {"speed": 1.2}})
+
+    # 全局关闭但凭据已配置 -> 允许单群开启
+    store.patch_group("g-1", set_sections={"web": {"enabled": True}, "tts": {"enabled": True, "voice_id": "v1"}})
+    assert store.resolve("g-1").web.enabled is True
+    assert store.resolve("g-1").tts.enabled is True
+    assert store.resolve("g-1").tts.voice_id == "v1"
+
+    # 没配凭据时拒绝单群打开 web / tts
+    no_key_store = GroupConfigStore(tmp_path / "group-config-nokey", BehaviorConfig())
+    with pytest.raises(GroupConfigError):
+        no_key_store.patch_group("g-1", set_sections={"web": {"enabled": True}})
+    with pytest.raises(GroupConfigError):
+        no_key_store.patch_group("g-1", set_sections={"tts": {"enabled": True}})
+
+    # 乐观锁版本冲突
+    cur_ver = store.version_of("g-1")
+    with pytest.raises(GroupConfigConflictError) as exc_info:
+        store.patch_group("g-1", set_sections={"ambient": {"cooldown_s": 90.0}}, expected_version=cur_ver + 10)
+    assert exc_info.value.actual == cur_ver

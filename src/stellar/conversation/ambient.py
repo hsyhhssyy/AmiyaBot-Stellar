@@ -22,7 +22,7 @@ import random
 import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from datetime import time as dt_time
@@ -47,8 +47,11 @@ _log = get_logger(stage="ambient")
 # 旁听落盘的节流间隔（秒）：同群 2 秒内只写一次，丢这点增量对「刚才聊了什么」没有影响
 _SAVE_INTERVAL_S = 2.0
 
-# 问句特征：中文群里很少加问号，「吗/呢/多少」这类更可靠
-_QUESTION_MARKS = ("?", "？", "吗", "呢", "多少", "什么", "怎么", "哪个", "为啥", "为什么", "求")
+# 问句特征：拆出「为什么/为啥」信号，其余词表与标点保持不变
+_WHY_MARKS = ("为什么", "为啥")
+_OTHER_LEXICAL_QUESTION_MARKS = ("吗", "呢", "多少", "什么", "怎么", "哪个", "求")
+_PUNCT_QUESTION_MARKS = ("?", "？")
+_QUESTION_MARKS = (*_PUNCT_QUESTION_MARKS, *_OTHER_LEXICAL_QUESTION_MARKS, *_WHY_MARKS)
 # 领域词：**加分项，不是门槛**。能给出知识库里有、别人给不出的东西时更容易被选中，
 # 但「不是游戏话题」不再等于「不该开口」——群里大半时间聊的本来就不是游戏。
 _DOMAIN_WORDS = (
@@ -371,16 +374,28 @@ class AmbientStore:
 
     def load(self, group_id: str, *, max_age_s: float) -> list[AmbientEntry]:
         """读回 ``max_age_s`` 以内的条目（旧→新）；不存在或读坏都返回空列表。"""
+        entries, _ = self.load_state(group_id, max_age_s=max_age_s)
+        return entries
+
+    def load_state(self, group_id: str, *, max_age_s: float) -> tuple[list[AmbientEntry], int]:
+        """读回窗口条目与累计观察条数；不存在或读坏返回 ``([], 0)``。"""
         try:
             raw = json.loads(self.path(group_id).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return []
+            return [], 0
         if not isinstance(raw, dict):
-            return []
+            return [], 0
 
         items = raw.get("entries")
         if not isinstance(items, list):
-            return []
+            return [], 0
+
+        raw_count = raw.get("observed_count")
+        observed_count = (
+            max(0, int(raw_count))
+            if isinstance(raw_count, (int, float)) and not isinstance(raw_count, bool)
+            else len(items)
+        )
 
         saved_at = raw.get("saved_at")
         # 保存时刻距现在过了多久：盘上的相对时间要整体往后平移这一段
@@ -408,6 +423,7 @@ class AmbientStore:
                         nickname=str(item.get("nickname") or ""),
                         channel="group",
                         channel_id=group_id,
+                        origin="ambient",
                         has_image=bool(image_urls),
                         image_urls=image_urls,
                         at_target=[str(name) for name in item.get("at_target") or [] if name],
@@ -415,15 +431,23 @@ class AmbientStore:
                     is_self=bool(item.get("is_self")),
                 )
             )
-        return entries
+        return entries, observed_count
 
-    def save(self, group_id: str, entries: Sequence[AmbientEntry], now: float) -> bool:
+    def save(
+        self,
+        group_id: str,
+        entries: Sequence[AmbientEntry],
+        now: float,
+        *,
+        observed_count: int = 0,
+    ) -> bool:
         """原子写入；``now`` 是调用方的单调时钟，用来算每条消息的 ``ago_s``。"""
         path = self.path(group_id)
         tmp = path.with_name(f"{path.name}.tmp")
         payload = {
             "group_id": group_id,
             "saved_at": time.time(),
+            "observed_count": max(0, int(observed_count)),
             "entries": [
                 {
                     "ago_s": max(0.0, now - item.ts),
@@ -480,6 +504,7 @@ class AmbientBuffer:
         # None = 纯内存（``ambient.persist=false``），重启后从头听
         self._store = store
         self._loaded: set[str] = set()
+        self._observed_counts: dict[str, int] = {}
         self._last_save: dict[str, float] = {}
 
     # ---------- 写 ----------
@@ -505,6 +530,8 @@ class AmbientBuffer:
         bucket.append(AmbientEntry(ts=self._clock(), ctx=ctx, is_self=is_self, blocked=blocked))
         self._groups.move_to_end(group_id)
         self._pushed += 1
+        if not is_self:
+            self._observed_counts[group_id] = self._observed_counts.get(group_id, 0) + 1
         self._enforce_group_limit()
         self._save(group_id)
         return len(bucket)
@@ -532,10 +559,18 @@ class AmbientBuffer:
     def clear(self, group_id: str) -> bool:
         """清空某个群的缓冲；存在则返回 True。"""
         existed = self._groups.pop(group_id, None) is not None
+        self._observed_counts.pop(group_id, None)
         self._loaded.add(group_id)
         if self._store is not None:
             self._store.delete(group_id)
         return existed
+
+    def observed_count(self, group_id: str) -> int:
+        """该群累计旁听到的群友消息数（不含机器人自己；可选持久化）。"""
+        if not group_id:
+            return 0
+        self._ensure_loaded(group_id)
+        return self._observed_counts.get(group_id, 0)
 
     # ---------- 读 ----------
 
@@ -631,10 +666,11 @@ class AmbientBuffer:
         if self._store is None or group_id in self._loaded:
             return
         self._loaded.add(group_id)
-        if group_id in self._groups:
-            return
-        entries = self._store.load(group_id, max_age_s=float(self._cfg.context_window_s))
-        if not entries:
+        entries, observed = self._store.load_state(
+            group_id, max_age_s=float(self._cfg.context_window_s)
+        )
+        self._observed_counts[group_id] = max(self._observed_counts.get(group_id, 0), observed)
+        if group_id in self._groups or not entries:
             return
         self._groups[group_id] = deque(entries, maxlen=max(2, int(self._cfg.window_size)))
 
@@ -654,7 +690,12 @@ class AmbientBuffer:
         self._last_save[group_id] = now
         bucket = self._groups.get(group_id)
         if bucket is not None:
-            self._store.save(group_id, list(bucket), now)
+            self._store.save(
+                group_id,
+                list(bucket),
+                now,
+                observed_count=self._observed_counts.get(group_id, 0),
+            )
 
 
 class _GroupState:
@@ -705,11 +746,13 @@ class ParticipationGate:
         rng: Callable[[], float] = random.random,
         wall_clock: Callable[[], datetime] = datetime.now,
         cfg_of: Callable[[str], AmbientConfig] | None = None,
+        join_scores_of: Callable[[str], Mapping[str, float]] | None = None,
     ) -> None:
         self._cfg = cfg
         # 分群覆盖：同一个闸门服务所有群，判定前按群解析一次。默认没有解析器，
         # 所有群共用传入的那份配置（测试与单群场景不必关心分群）。
         self._cfg_of = cfg_of
+        self._join_scores_of = join_scores_of
         self._clock = clock
         self._rng = rng
         # 免打扰时段要的是「墙上时间」，与冷却用的单调时钟不是一回事：
@@ -777,8 +820,16 @@ class ParticipationGate:
         #
         # 分数先算：被配额/参与率/冷却挡下的话轮也要带着分数进记录，否则调参时分不清
         # 挡掉的是高分问题还是低分闲聊。计算是纯正则；顺序仍是被点名优先、频率闸其次。
+        learned_scores = self._learned_scores_for(group_id)
         breakdown: dict[str, float] = {}
-        score, score_reason = self.score_join(focus, messages[:start], details=breakdown, cfg=cfg)
+        score, score_reason = self.score_join(
+            focus,
+            messages[:start],
+            details=breakdown,
+            cfg=cfg,
+            learned_scores=learned_scores,
+        )
+        _, question_source = self._resolve_question_bonus(focus.ctx.text or "", cfg, learned_scores)
         effective = score * state.willingness
         # 阈值分两档：提到名字（但不像在叫它）时门槛放低一点，
         # 纯旁观时门槛最高——插话是加进去的，不是被要求的。
@@ -812,6 +863,9 @@ class ParticipationGate:
             "multi_party": self._multi_party_blocked(messages, cfg),
             "judge_worthy": self._judge_worthy(effective, cfg),
         }
+
+        if question_source:
+            detail["question_source"] = question_source
 
         def with_detail(decision: ParticipationDecision) -> ParticipationDecision:
             """把这份判定明细挂上去：沉默的回合靠它说明「为什么憋住」。"""
@@ -974,6 +1028,51 @@ class ParticipationGate:
             )
         )
 
+    def _learned_scores_for(self, group_id: str) -> Mapping[str, float] | None:
+        if self._join_scores_of is None or not group_id:
+            return None
+        try:
+            return self._join_scores_of(group_id)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _resolve_question_bonus(
+        text: str,
+        cfg: AmbientConfig,
+        learned_scores: Mapping[str, float] | None = None,
+    ) -> tuple[float, str]:
+        """按词类优先级与每群学习/覆盖值计算问句加分，返回 ``(bonus, source)``。"""
+        has_why = any(mark in text for mark in _WHY_MARKS)
+        has_other = any(mark in text for mark in _OTHER_LEXICAL_QUESTION_MARKS)
+        has_punct = any(mark in text for mark in _PUNCT_QUESTION_MARKS)
+        if not (has_why or has_other or has_punct):
+            return 0.0, ""
+
+        overrides = cfg.join_score_overrides or {}
+        if "why_question" in overrides:
+            why_bonus = float(overrides["why_question"])
+            why_source = "override:why_question"
+        elif learned_scores is not None and "why_question" in learned_scores:
+            why_bonus = float(learned_scores["why_question"])
+            why_source = "learned:why_question"
+        else:
+            why_bonus = _QUESTION_BONUS
+            why_source = "default"
+
+        if has_other:
+            if has_why and why_bonus > _QUESTION_BONUS:
+                raw_bonus, source = why_bonus, why_source
+            else:
+                raw_bonus, source = _QUESTION_BONUS, "default"
+        elif has_why:
+            raw_bonus, source = why_bonus, why_source
+        else:
+            raw_bonus, source = _QUESTION_BONUS, "default"
+
+        scaled = min(0.50, max(0.0, raw_bonus * float(cfg.question_bonus_scale)))
+        return scaled, source
+
     def score_join(
         self,
         entry: AmbientEntry,
@@ -981,6 +1080,7 @@ class ParticipationGate:
         *,
         details: dict[str, float] | None = None,
         cfg: AmbientConfig | None = None,
+        learned_scores: Mapping[str, float] | None = None,
     ) -> tuple[float, str]:
         """给「主动接话」打分（0–0.95）并给出理由标签。
 
@@ -1009,15 +1109,17 @@ class ParticipationGate:
             if details is not None:
                 details[name] = round(value, 3)
 
+        active_cfg = cfg or self._cfg
         lowered = text.lower()
-        has_question = any(mark in text for mark in _QUESTION_MARKS)
+        question_bonus, question_source = self._resolve_question_bonus(text, active_cfg, learned_scores)
+        has_question = bool(question_source)
         has_domain = any(word in lowered for word in _DOMAIN_WORDS)
 
         score = _BASE_BONUS
         if details is not None:
             details["base"] = round(score, 3)
         if has_question:
-            add("question", _QUESTION_BONUS)
+            add("question", question_bonus)
         if has_domain:
             add("domain", _DOMAIN_BONUS)
         if _ENTITY_RE.search(text):
@@ -1445,12 +1547,16 @@ class AmbientWatcher:
         control: GroupControl | None = None,
         on_decision: DecisionHandler | None = None,
         cfg_of: Callable[[str], AmbientConfig] | None = None,
+        seen_of: Callable[[str], int] | None = None,
+        style_min_of: Callable[[str], int] | None = None,
     ) -> None:
         self._buffer = buffer
         self._gate = gate
         self._cfg = cfg
         # 分群覆盖：debounce、最小窗口、观察模式和预算都按群取
         self._cfg_of = cfg_of
+        self._seen_of = seen_of
+        self._style_min_of = style_min_of
         self._on_join = on_join
         self._judge = judge
         self._control = control
@@ -1484,6 +1590,41 @@ class AmbientWatcher:
             return self._cfg_of(group_id)
         except Exception:  # 覆盖文件损坏、并发写盘等
             return self._cfg
+
+    def _observe_target(self, group_id: str, cfg: AmbientConfig) -> int:
+        """本群自动观察期消息门槛（0 = 未开启自动观察期）。"""
+        explicit = max(0, int(getattr(cfg, "observe_min_messages", 0) or 0))
+        if explicit > 0:
+            return explicit
+        if getattr(cfg, "observe_follow_style", False):
+            if self._style_min_of is not None:
+                try:
+                    return max(0, int(self._style_min_of(group_id)))
+                except Exception:
+                    return 200
+            return 200
+        return 0
+
+    def _observed_seen(self, group_id: str) -> int:
+        seen = self._buffer.observed_count(group_id)
+        if self._seen_of is not None:
+            try:
+                seen = max(seen, int(self._seen_of(group_id)))
+            except Exception:
+                pass
+        return seen
+
+    def observe_status(self, group_id: str) -> dict[str, Any]:
+        """该群当前观察期进度（供控制台展示）。"""
+        cfg = self._cfg_for(group_id)
+        target = self._observe_target(group_id, cfg)
+        seen = self._observed_seen(group_id)
+        return {
+            "active": bool(target > 0 and seen < target),
+            "seen": seen,
+            "target": target,
+            "observe_only": bool(cfg.observe_only),
+        }
 
     def observe(self, group_id: str, ctx: RequestContext, *, blocked: bool = False) -> None:
         """旁听到一条消息：入缓冲并重置该群的评估计时器。
@@ -1613,6 +1754,24 @@ class AmbientWatcher:
             )
             self._publish(messages[-1].ctx, decision, messages, started)
             return
+
+        target = self._observe_target(group_id, cfg)
+        if target > 0 and decision.reason != "addressed":
+            seen = self._observed_seen(group_id)
+            if seen < target:
+                self.would_join_count += 1
+                decision.detail["observing"] = {
+                    "seen": seen,
+                    "target": target,
+                    "remaining": target - seen,
+                }
+                log.info(
+                    f"would_join action={decision.action} reason={decision.reason} "
+                    f"confidence={decision.confidence:.2f} score={decision.score:.2f} "
+                    f"chain={decision.reply_chain} window={len(messages)} observing={seen}/{target}"
+                )
+                self._publish(messages[-1].ctx, decision, messages, started)
+                return
 
         # 灰区判官：本地分刚过线、拿不准「这句是不是在跟别人说话」时，再花一次小模型调用。
         # **只有明确的否才改判**：超时、异常、返回格式不认识一律按放行——

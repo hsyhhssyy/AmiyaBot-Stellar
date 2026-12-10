@@ -50,6 +50,7 @@ from stellar.config import (
     AmbientConfig,
     Blocklist,
     BlocklistError,
+    GroupConfigConflictError,
     GroupConfigError,
     GroupConfigStore,
     LLMConfig,
@@ -59,10 +60,19 @@ from stellar.config import (
     check_profiles,
     fold_profiles,
 )
-from stellar.config.models import TTS_DEFAULT_BASE_URLS, ServerConfig, WebUIConfig
+from stellar.config.models import (
+    TTS_DEFAULT_BASE_URLS,
+    BehaviorConfig,
+    ServerConfig,
+    WebUIConfig,
+    overridable_fields,
+    overridable_sections,
+    section_model,
+)
 from stellar.core.billing import BillingStore, day_of
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
+from stellar.integrations.group_tune import ambient_to_levels
 from stellar.integrations.tts import ModelVerseVoiceAdmin, ModelVerseVoiceError
 from stellar.stickers import UPDATE_EMPTY
 from stellar.webui.probe import chat_probe
@@ -70,6 +80,7 @@ from stellar.webui.schema import (
     SECTIONS,
     describe,
     describe_group_fields,
+    describe_group_sections,
     describe_profile_fields,
     describe_servers,
     field_defaults,
@@ -128,6 +139,8 @@ _POST_ROUTES = (
     "/api/profiles/save",
     "/api/profiles/test",
     "/api/groups/ambient",
+    "/api/groups/config",
+    "/api/groups/self-tune/reset",
     "/api/groups/delete",
     "/api/groups/blocked",
     "/api/records/clear",
@@ -413,6 +426,34 @@ def _ambient_from_raw(raw: dict[str, Any]) -> AmbientConfig:
         return AmbientConfig()
 
 
+def _behavior_from_raw(raw: dict[str, Any]) -> BehaviorConfig:
+    """从配置原文解析一份完整行为参数；单段损坏时该段退回默认。"""
+    sections: dict[str, Any] = {}
+    for name in overridable_sections():
+        model = section_model(name)
+        if model is None:
+            continue
+        block = raw.get(name)
+        try:
+            sections[name] = model.model_validate(block if isinstance(block, dict) else {})
+        except ValidationError:
+            sections[name] = model()
+    return BehaviorConfig(**sections)
+
+
+def _overridable_dump(behavior: BehaviorConfig) -> dict[str, dict[str, Any]]:
+    """按可覆盖字段裁剪每段配置字典，自动排除 ``global_only`` 与敏感凭据。"""
+    tts_provider = behavior.tts.provider
+    dumped: dict[str, dict[str, Any]] = {}
+    for sec in overridable_sections():
+        fields = overridable_fields(sec, tts_provider=tts_provider)
+        if not fields:
+            continue
+        sec_dump = getattr(behavior, sec).model_dump()
+        dumped[sec] = {key: sec_dump[key] for key in fields if key in sec_dump}
+    return dumped
+
+
 def _int_param(params: dict[str, list[str]], key: str, default: int, low: int, high: int) -> int:
     """取一个夹在 ``[low, high]`` 的整数查询参数；非法值退回默认值。"""
     raw = (params.get(key) or [""])[0]
@@ -541,6 +582,8 @@ class _State:
     group_directory: Any | None = None
     # 分群接话覆盖：与运行期共用的同一份 store，写盘后立即影响判定。
     group_config: GroupConfigStore | None = None
+    # 分群观察期状态（由 AmbientWatcher.observe_status 注入）
+    observe_status: Callable[[str], dict[str, Any]] | None = None
     # 分群屏蔽名单：与网关、主链路共用同一个实例
     blocklist: Blocklist | None = None
     # 热重载：保存成功后由装配根提供的回调（内部投递回事件循环）。
@@ -1447,8 +1490,10 @@ class _State:
 
         store = self.group_config
         block_store = self.blocklist
-        overrides = {group: store.override(group) for group in store.groups()} if store is not None else {}
-        ids = set(profile["bindings"]) | set(style_groups) | set(kb_groups) | set(overrides)
+        section_overrides = (
+            {group: store.override_sections(group) for group in store.groups()} if store is not None else {}
+        )
+        ids = set(profile["bindings"]) | set(style_groups) | set(kb_groups) | set(section_overrides)
         if block_store is not None:
             # 只被屏蔽过、还没学到东西的群也要列出来，否则名单没有入口管理
             ids |= set(block_store.groups())
@@ -1459,6 +1504,9 @@ class _State:
             style_item = style_groups.get(group_id) or {}
             kb_item = kb_groups.get(group_id) or {}
             preset = profile["bindings"].get(group_id, "")
+            override_count = sum(
+                len(fields) for fields in (section_overrides.get(group_id) or {}).values() if isinstance(fields, dict)
+            )
             groups.append(
                 {
                     "id": group_id,
@@ -1470,8 +1518,9 @@ class _State:
                     "notes": int(kb_item.get("note_count") or 0),
                     "preset": preset,
                     "preset_name": preset_names.get(preset, preset) or "默认模型",
-                    "override_count": len(overrides.get(group_id) or {}),
+                    "override_count": override_count,
                     "blocked_count": len(block_store.users(group_id)) if block_store is not None else 0,
+                    "observing": self._group_observe_status(group_id),
                 }
             )
         groups.sort(key=lambda item: (-item["messages"], item["id"]))
@@ -1482,6 +1531,7 @@ class _State:
 
         raw, _err = _parse_raw(self.read_text()[0])
         ambient = _ambient_from_raw(raw)
+        behavior = _behavior_from_raw(raw)
         return {
             "ok": True,
             "groups": groups,
@@ -1495,6 +1545,7 @@ class _State:
                 "editable": store is not None,
                 "dir": str(store.root) if store is not None else "",
             },
+            "sections": describe_group_sections(tts_provider=behavior.tts.provider),
             "style": {
                 "available": bool(style),
                 "stats": style.get("stats") or {},
@@ -1506,6 +1557,18 @@ class _State:
                 "config": groupkb.get("config") or {},
             },
         }
+
+    def _group_observe_status(self, group_id: str) -> dict[str, Any]:
+        """读取群观察期状态；未装配或出错时返回空映射。"""
+        fn = self.observe_status
+        if fn is None:
+            return {}
+        try:
+            data = fn(group_id)
+        except Exception as exc:
+            _log.debug(f"observe status failed group={group_id[:8]}… err={type(exc).__name__}: {exc}")
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def group_membership(self, group_ids: list[str]) -> dict[str, Any]:
         """批量判断机器人在不在群：只返回判得出来的项，``None`` 的群不进结果。"""
@@ -1538,9 +1601,25 @@ class _State:
 
         store = self.group_config
         overrides = store.override(target) if store is not None else {}
+        section_overrides = store.override_sections(target) if store is not None else {}
+        version = store.version_of(target) if store is not None else 0
         raw, _err = _parse_raw(self.read_text()[0])
         ambient = _ambient_from_raw(raw)
+        behavior = _behavior_from_raw(raw)
+        effective_behavior = store.resolve(target) if store is not None else behavior
         effective = store.ambient_for(target).model_dump() if store is not None else ambient.model_dump()
+        self_tune_raw = store.self_tune_state(target) if store is not None else {}
+        self_tune_levels = ambient_to_levels(
+            effective_behavior.ambient,
+            self_tune_raw.get("profile") if isinstance(self_tune_raw, dict) else None,
+        )
+        self_tune = {
+            **self_tune_raw,
+            "levels": self_tune_levels,
+            "managed_fields": list(self_tune_raw.get("managed_fields") or []),
+            "history": list(self_tune_raw.get("history") or []),
+            "enabled": effective_behavior.ambient.self_tune_enabled,
+        }
         # None = 判不出来（无权限 / 超时），页面只对 False 做「已退群」处理
         in_group = info.get("in_group") if isinstance(info, dict) else None
         blocked_users: list[dict[str, Any]] = []
@@ -1587,7 +1666,14 @@ class _State:
             "preset_name": preset_names.get(preset, preset) or "默认模型",
             "presets": profile["presets"],
             "active": profile["active"],
+            "version": version,
             "overrides": overrides,
+            "section_overrides": section_overrides,
+            "global_sections": _overridable_dump(behavior),
+            "effective_sections": _overridable_dump(effective_behavior),
+            "group_sections": describe_group_sections(tts_provider=behavior.tts.provider),
+            "observing": self._group_observe_status(target),
+            "self_tune": self_tune,
             "ambient": {
                 "global": ambient.model_dump(),
                 "effective": effective,
@@ -1615,15 +1701,118 @@ class _State:
             values = {}
         if not isinstance(values, dict):
             return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "values 应当是字段表"}
+        version = payload.get("version")
+        if version is not None and (not isinstance(version, int) or isinstance(version, bool)):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "version 应当是整数"}
 
         try:
-            saved = store.save_ambient(group, values)
+            saved = store.save_ambient(group, values, expected_version=version)
+        except GroupConfigConflictError as exc:
+            return HTTPStatus.CONFLICT, {
+                "ok": False,
+                "code": "conflict",
+                "expected_version": exc.expected,
+                "actual_version": exc.actual,
+                "message": str(exc),
+            }
         except GroupConfigError as exc:
             return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": str(exc)}
         except OSError as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
         _log.info(f"group ambient saved group={group[:8]}… fields={len(saved)}")
-        return HTTPStatus.OK, {"ok": True, "group": group, "overrides": saved, "view": self.groups_view()}
+        return HTTPStatus.OK, {
+            "ok": True,
+            "group": group,
+            "version": store.version_of(group),
+            "overrides": saved,
+            "view": self.groups_view(),
+        }
+
+    def save_group_config(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """按段写入/删除某群配置覆盖，支持乐观锁版本冲突检测。"""
+        store = self.group_config
+        if store is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {
+                "ok": False,
+                "message": "分群配置未就绪（救援模式或没装配分群配置存储）",
+            }
+        group = str(payload.get("group") or "").strip()
+        if not group:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+
+        set_sections = payload.get("set")
+        if set_sections is None:
+            set_sections = {}
+        if not isinstance(set_sections, dict):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "set 应当是分段字段表"}
+
+        delete_fields = payload.get("delete")
+        if delete_fields is None:
+            delete_fields = {}
+        if not isinstance(delete_fields, dict):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "delete 应当是分段字段列表"}
+
+        version = payload.get("version")
+        if version is not None and (not isinstance(version, int) or isinstance(version, bool)):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "version 应当是整数"}
+
+        try:
+            override = store.patch_group(
+                group,
+                set_sections=set_sections,
+                delete_fields=delete_fields,
+                expected_version=version,
+            )
+        except GroupConfigConflictError as exc:
+            return HTTPStatus.CONFLICT, {
+                "ok": False,
+                "code": "conflict",
+                "expected_version": exc.expected,
+                "actual_version": exc.actual,
+                "message": str(exc),
+            }
+        except GroupConfigError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": str(exc)}
+        except OSError as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
+        total = sum(len(fields) for fields in override.sections.values())
+        _log.info(f"group config saved group={group[:8]}… fields={total} version={override.version}")
+        return HTTPStatus.OK, {
+            "ok": True,
+            "group": group,
+            "version": override.version,
+            "section_overrides": override.sections,
+            "overrides": override.ambient,
+            "view": self.groups_view(),
+        }
+
+    def reset_group_self_tune(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """撤销本群由工具写入的自动调参项，保留管理员手工配置。"""
+        store = self.group_config
+        if store is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {
+                "ok": False,
+                "message": "分群配置未就绪（救援模式或没装配分群配置存储）",
+            }
+        group = str(payload.get("group") or "").strip()
+        if not group:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+        try:
+            cleared = store.clear_self_tune(group)
+        except GroupConfigError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": str(exc)}
+        except OSError as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
+        _log.info(f"group self_tune reset group={group[:8]}… cleared={cleared}")
+        return HTTPStatus.OK, {
+            "ok": True,
+            "group": group,
+            "cleared": cleared,
+            "version": store.version_of(group),
+            "section_overrides": store.override_sections(group),
+            "overrides": store.override(group),
+            "view": self.groups_view(),
+        }
 
     def delete_group(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """从群聊管理里删掉一个群：解绑模型组合、清分群覆盖、清风格与记忆。
@@ -2309,6 +2498,14 @@ class _Handler(BaseHTTPRequestHandler):
             status, body = self.state.save_group_ambient(payload)
             self._json(status, body)
             return
+        if route == "/api/groups/config":
+            status, body = self.state.save_group_config(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/self-tune/reset":
+            status, body = self.state.reset_group_self_tune(payload)
+            self._json(status, body)
+            return
         if route == "/api/groups/delete":
             status, body = self.state.delete_group(payload)
             self._json(status, body)
@@ -2426,6 +2623,10 @@ class ConsoleHandle:
     def attach_group_config(self, store: GroupConfigStore) -> None:
         """注入分群配置 store：与运行期共用同一实例，写盘即生效。"""
         self.server.state.group_config = store  # type: ignore[attr-defined]
+
+    def attach_observe_status(self, fn: Callable[[str], dict[str, Any]]) -> None:
+        """注入分群观察期状态回调：供群聊列表与详情页展示进度。"""
+        self.server.state.observe_status = fn  # type: ignore[attr-defined]
 
     def attach_blocklist(self, store: Blocklist) -> None:
         """注入屏蔽名单：网关与主链路用的是同一份内存。"""

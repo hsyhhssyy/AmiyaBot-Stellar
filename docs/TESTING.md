@@ -32,7 +32,8 @@
 | 谁能 import 框架 | `ARCHITECTURE.md` §分层 | `test_isolation.py` |
 | 注释与文档的写法 | `AGENTS.md` §注释与文档 | `test_doc_hygiene.py` |
 | 配置结构、必填项、模板 | `CONFIGURATION.md` | `test_config.py` |
-| 分群接话覆盖（继承 / 恢复 / 值域） | `CONFIGURATION.md` §ambient | `test_group_config.py` |
+| 分群全段覆盖（继承 / 恢复 / 版本冲突 / 值域） | `CONFIGURATION.md` §ambient | `test_group_config.py` |
+| 本群发言倾向内置自调节工具 | `BEHAVIOR.md` §5 | `test_group_tune.py` |
 | 分群屏蔽名单（两档语义、落盘、容错） | `BEHAVIOR.md` §5 | `test_blocklist.py` |
 | 保存后的热重载 | `OPERATIONS.md` §配置控制台 | `test_reload.py` |
 | 模型预设、角色组合、群绑定、旧写法折叠 | `MODELS.md`、`CONFIGURATION.md` §profiles | `test_profiles.py` |

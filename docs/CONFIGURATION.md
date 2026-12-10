@@ -348,10 +348,14 @@ profiles:
 
 整段关掉（`enabled: false`）就退回「只回 @」的老行为。参数语义见 `docs/BEHAVIOR.md` 第 5 节。
 
-**这里的值是全局默认，不是每个群的最终值。** 控制台「群聊管理」页按群覆盖开口倾向，
-覆盖率存在 `data/group-config/<sha256(openid)[:16]>.json`（只记显式改过的字段）：
-生效顺序是内置默认 → 本段 → 该群覆盖，私聊与频道直接用本段。文件里删掉一个字段
-（或在控制台点「恢复继承」）就回到继承，不需要抄一份默认值。只列一处：
+**这里的值是全局默认，不是每个群的最终值。** 控制台「群聊管理」页支持对全部非 `global_only` 的配置段按群覆盖，
+覆盖数据存在 `data/group-config/<sha256(openid)[:16]>.json`（含 `version` 乐观锁、`sections` 覆盖及 `self_tune` 状态）：
+生效顺序是内置默认 → 全局 `config.yaml` → 该群覆盖，私聊与频道直接使用全局配置。删掉字段
+（或在控制台点「恢复继承」）即回到继承，显式 `false` / `0` / `""` / `[]` 会正确覆盖全局；列表整体替换不合并。
+
+除 `llm` 与 `mcp` 整段外，各配置段中被标为 `global_only` 的字段（例如进程级存储目录、缓存大小、`api_key`、`tts.provider` 等）
+禁止按群覆盖。未在 `ambient` 表单独列出的字段均在模型定义处通过 `json_schema_extra={"global_only": True}` 统一声明，
+新字段默认自动加入可覆盖列表与控制台表单：
 
 | 只在全局 | 原因 |
 |---|---|
@@ -359,13 +363,14 @@ profiles:
 | `persist` / `dir` | 落盘位置在装配时绑定，热重载也无法改 |
 | `max_groups` | 状态表上限是进程级的 |
 
-其余字段都可以按群覆盖（清单在 `config/groupconfig.py` 的 `GROUP_AMBIENT_FIELDS`）。
-覆盖值合并后走与启动期同一套校验（`check_ambient`），非法值在保存时就被拦下。
+其余可覆盖字段由 `config/models.py::overridable_fields` 自动派生，保存时统一走与启动期同一套交叉校验。
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 旁听开关；**不影响**叫名字触发 |
 | `observe_only` | `true` | 观察档：只记 `would_join` 不发言。接新群先跑一段时间 |
+| `observe_follow_style` | `false` | 观察期联动：开启且 `observe_min_messages=0` 时，自动复用 `style.min_messages` 作为本群观察期条数 |
+| `observe_min_messages` | `0` | 观察期暂停门槛：到达前照常旁听与学习，仅暂停普通接话与「回我」；0 = 关闭，优先级高于联动开关 |
 | `window_size` | `30` | 每群旁听条数 |
 | `persist` | `true` | 重启后恢复旁听窗口（每群一个 JSON，存原始群消息） |
 | `dir` | `data/ambient` | 存档目录（容器里要在 `data` 卷下） |
@@ -398,6 +403,12 @@ profiles:
 | `budget_s` | `25` | 主动路径总预算；超时直接放弃，绝不发错误文案 |
 | `reply_window_s` | `120` | 「回我」判定窗口 |
 | `names` | `阿米娅 / amiya / 兔兔` | 隐性 @ 的名字表；改完跑 `tests/test_summon.py` |
+| `question_bonus_scale` | `1.0` | 「为什么/为啥」学习加成缩放倍率（0–1.5，0 = 关闭该项加分） |
+| `join_score_overrides` | `{}` | 手工覆盖指定信号（如 `why_question`）的主动接话加分，优先级高于学习值 |
+| `self_tune_enabled` | `false` | 是否允许群内通过内置工具 `stellar_group` 按 0–1 抽象档位调整本群发言倾向 |
+| `self_tune_max_step` | `0.25` | 工具单次调参最大步长 |
+| `self_tune_cooldown_s` | `1800` | 同群两次工具调参的冷却时间（秒） |
+| `self_tune_min_reporters` | `2` | 非管理员反馈达成一致所需的最少群友人数 |
 
 阈值越高越保守：`0.5` 以上基本只接明确的提问。
 
@@ -424,6 +435,9 @@ profiles:
 | `timeout_s` | `40` | 单次归纳超时；失败保留旧档案 |
 | `max_groups` | `50` | 档案数量上限，按最久未更新淘汰（内存与磁盘同时收敛） |
 | `blocked_words` | 内置表 | 命中即整条丢弃。**显式配置会替换内置表**（不合并），要补就写全 |
+| `join_score_enabled` | `true` | 是否随风格归纳搭便车学习每群接话信号分值（不增加额外模型调用） |
+| `join_score_min_samples` | `12` | 学习分值生效所需的最少有效样本数 |
+| `join_score_max_samples_per_distill` | `12` | 单轮归纳最多附带评估的信号样本数 |
 
 容易踩的点：
 
@@ -464,6 +478,9 @@ profiles:
 | `min_score` | `0.15` | 相关性门槛（0–1） |
 | `reset_admin_only` | `true` | `/memory reset` 仅群管理员可用：群共享记忆不能谁都能抹掉 |
 | `blocked_words` | 内置表 | 命中即整条丢弃。**显式配置会替换内置表**（不合并），要补就写全 |
+| `join_score_enabled` | `true` | 是否随风格归纳搭便车学习每群接话信号分值（不增加额外模型调用） |
+| `join_score_min_samples` | `12` | 学习分值生效所需的最少有效样本数 |
+| `join_score_max_samples_per_distill` | `12` | 单轮归纳最多附带评估的信号样本数 |
 
 容易踩的点：
 

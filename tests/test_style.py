@@ -26,11 +26,14 @@ from stellar.agent.prompt import build_system_prompt
 from stellar.config import BehaviorConfig, StyleConfig
 from stellar.conversation.reply import ListReplyChannel
 from stellar.conversation.style import (
+    JOIN_SIGNAL_SPECS,
     StyleLearner,
     StyleStore,
     blend_surface,
+    compute_signal_bonus,
     level_for,
     normalize_trait,
+    parse_distill_result,
     parse_traits,
     render_block,
 )
@@ -648,3 +651,83 @@ async def test_snapshot_lists_archived_groups_after_restart(work_dir: Path) -> N
     snap = restarted.snapshot()
     assert [group["group_id"] for group in snap["groups"]] == [GROUP]
     assert snap["groups"][0]["messages_seen"] == 1
+
+
+# ---------------------------------------------------------------------------
+# #6 接话信号（why_question）随风格归纳单次评估、阈值、限幅与滑动衰减
+# ---------------------------------------------------------------------------
+
+
+def test_parse_distill_result_handles_traits_and_signal_verdicts() -> None:
+    raw = json.dumps(
+        {
+            "fillers": ["草"],
+            "signal_labels": [
+                {"id": 1, "signal": "why_question", "label": "direct_help"},
+                {"id": 2, "signal": "why_question", "label": "rhetorical"},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    traits, verdicts = parse_distill_result(raw, [])
+    assert traits is not None and traits["fillers"] == ["草"]
+    assert verdicts == [(1, "why_question", "direct_help"), (2, "why_question", "rhetorical")]
+
+    # 畸形 JSON 降级为 None，不抛异常
+    bad_traits, bad_verdicts = parse_distill_result("{broken", [])
+    assert bad_traits is None and bad_verdicts == []
+
+
+def test_compute_signal_bonus_min_samples_and_bounds() -> None:
+    spec = JOIN_SIGNAL_SPECS["why_question"]
+    assert compute_signal_bonus(spec, 5.0, 5.0, min_samples=12) == spec.default_bonus
+    high = compute_signal_bonus(spec, 20.0, 20.0, min_samples=12)
+    low = compute_signal_bonus(spec, 20.0, 0.0, min_samples=12)
+    assert spec.min_bonus <= low < spec.default_bonus < high <= spec.max_bonus
+
+
+async def test_learner_piggybacks_signal_eval_and_persists_no_raw_text(work_dir: Path) -> None:
+    """搭便车同一次 LLM 调用学习 why_question 分值，档案里只落统计不落原始聊天文本。"""
+    payload = json.dumps(
+        {
+            "fillers": ["草"],
+            "signal_labels": [
+                {"id": i, "signal": "why_question", "label": "rhetorical"}
+                for i in range(1, 13)
+            ],
+        },
+        ensure_ascii=False,
+    )
+    llm = StubDistiller([payload, payload])
+    cfg = _cfg(
+        min_messages=4,
+        distill_every=4,
+        join_score_enabled=True,
+        join_score_min_samples=3,
+        join_score_max_samples_per_distill=4,
+    )
+    directory = work_dir / "style-sig"
+    learner = StyleLearner(cfg, llm=llm, store=StyleStore(directory), clock=FakeClock())
+
+    for round_idx in range(2):
+        for msg_idx in range(4):
+            learner.observe(
+                make_ctx(
+                    f"为什么今天卡池这么歪_secret_text_{round_idx}_{msg_idx}",
+                    user_id=f"u{msg_idx}",
+                )
+            )
+        await learner.drain()
+
+    assert llm.call_count == 2  # 没有额外 LLM 调用
+    scores = learner.join_scores_for(GROUP)
+    assert "why_question" in scores
+    assert scores["why_question"] < JOIN_SIGNAL_SPECS["why_question"].default_bonus
+
+    snap = learner.snapshot()
+    sig_info = snap["groups"][0]["join_scores"]["why_question"]
+    assert sig_info["sample_count"] <= 48  # 滑动衰减窗口上限
+
+    # 原始群聊文本绝不能落盘到风格档案 JSON
+    dumped = next(directory.glob("*.json")).read_text(encoding="utf-8")
+    assert "_secret_text_" not in dumped

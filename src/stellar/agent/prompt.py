@@ -289,6 +289,7 @@ def build_prompt_parts(
     group_context: str | None = None,
     web_ok: bool = False,
     expense_ok: bool = False,
+    group_tune_ok: bool = False,
     voice_ok: bool = False,
     speak: bool = False,
     sticker_block: str | None = None,
@@ -355,6 +356,7 @@ def build_prompt_parts(
         group_context=group_context,
         web_ok=web_ok,
         expense_ok=expense_ok,
+        group_tune_ok=group_tune_ok,
         voice_ok=voice_ok,
         speak=speak,
         sticker_block=sticker_block,
@@ -372,6 +374,7 @@ def _turn_blocks(
     group_context: str | None,
     web_ok: bool,
     expense_ok: bool,
+    group_tune_ok: bool,
     voice_ok: bool,
     speak: bool,
     sticker_block: str | None,
@@ -416,6 +419,13 @@ def _turn_blocks(
             "用户询问本群或当前私聊的花销时，调用可用的费用查询工具，按其返回的金额回答；"
             "不要猜测金额、其他会话的费用、API Key 或调用用途。"
         )
+    if group_tune_ok and mode != "join":
+        blocks.append(
+            "# 系统能力：本群发言倾向调节\n"
+            "仅作用于当前群。当群管理员要求、或多位群友明确反馈你最近插话太频繁或太安静时，"
+            "先调用 get_group_speaking_profile 查看当前 0–1 档位，再按需调用 "
+            "set_group_speaking_profile 做温和调整或恢复默认。不要向群友提及工具名或内部配置项。"
+        )
 
     # 「只 @ 不说话」只属于被点名的场景：接话那轮的用户消息是旁听记录，不是召唤，
     # 留着这段假前提会让模型按「有人只 @ 了我」来答。
@@ -456,6 +466,7 @@ def build_system_prompt(
     group_context: str | None = None,
     web_ok: bool = False,
     expense_ok: bool = False,
+    group_tune_ok: bool = False,
     voice_ok: bool = False,
     speak: bool = False,
     sticker_block: str | None = None,
@@ -475,6 +486,7 @@ def build_system_prompt(
         group_context=group_context,
         web_ok=web_ok,
         expense_ok=expense_ok,
+        group_tune_ok=group_tune_ok,
         voice_ok=voice_ok,
         speak=speak,
         sticker_block=sticker_block,
@@ -602,12 +614,15 @@ class PromptBuilder:
         group_context: str | None = None,
         web_ok: bool = False,
         expense_ok: bool = False,
+        group_tune_ok: bool = False,
         speak: bool = False,
         sticker_block: str | None = None,
+        cfg: BehaviorConfig | None = None,
+        voice_ok: bool | None = None,
     ) -> PromptParts:
         """生成本次运行的提示词（``mode="join"`` 时追加接话约束）。"""
         return build_prompt_parts(
-            self._cfg,
+            cfg or self._cfg,
             self._instructions,
             kb_ok=kb_ok,
             mode=mode,
@@ -616,7 +631,8 @@ class PromptBuilder:
             group_context=group_context,
             web_ok=web_ok,
             expense_ok=expense_ok,
-            voice_ok=self._voice_ok,
+            group_tune_ok=group_tune_ok,
+            voice_ok=self._voice_ok if voice_ok is None else voice_ok,
             speak=speak,
             sticker_block=sticker_block,
         )

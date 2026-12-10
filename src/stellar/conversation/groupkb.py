@@ -771,8 +771,10 @@ class GroupKnowledge:
         *,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
+        cfg_of: Callable[[str], GroupKBConfig] | None = None,
     ) -> None:
         self._cfg = cfg
+        self._cfg_of = cfg_of
         self._llm = llm
         self._store = store or GroupKBStore(cfg.dir)
         self._clock = clock
@@ -785,6 +787,14 @@ class GroupKnowledge:
         self._closed = False
         self.distill_count = 0
         self.failure_count = 0
+
+    def _cfg_for(self, group_id: str) -> GroupKBConfig:
+        if self._cfg_of is None or not group_id:
+            return self._cfg
+        try:
+            return self._cfg_of(group_id)
+        except Exception:
+            return self._cfg
 
     def set_llm(self, llm: LLMClient | None) -> None:
         """热重载换了默认模型：后续归纳跟着用新客户端，已排队的任务不追溯。"""
@@ -799,10 +809,13 @@ class GroupKnowledge:
         机器人自己的发言也不进——它说过的话是结论，不是「群里发生过的事」；
         记下来会让一次答错被反复引用成事实。
         """
-        if not self._cfg.enabled or self._closed:
+        if self._closed:
             return
         group_id = (channel_id or ctx.channel_id or "").strip()
         if ctx.channel != "group" or not group_id:
+            return
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled:
             return
         if (ctx.user_id or "") in _SELF_IDS:
             return
@@ -815,7 +828,7 @@ class GroupKnowledge:
         if text.startswith("/"):
             return  # 命令不是「大家聊了什么」
 
-        limit = max(20, int(self._cfg.max_chars_per_msg))
+        limit = max(20, int(cfg.max_chars_per_msg))
         if len(text) > limit:
             text = text[:limit]
         if not text:
@@ -830,12 +843,12 @@ class GroupKnowledge:
         self._last_msg_at[group_id] = now
 
         # 先按「上一段已经结束」判一次：这一条属于新话题，不该混进上一段记忆
-        if gap >= float(self._cfg.idle_gap_s):
+        if gap >= float(cfg.idle_gap_s):
             self._maybe_distill(group_id, now, ended=True)
 
         bucket = self._pending.get(group_id)
         if bucket is None:
-            bucket = deque(maxlen=max(20, int(self._cfg.window_size)))
+            bucket = deque(maxlen=max(20, int(cfg.window_size)))
             self._pending[group_id] = bucket
         bucket.append(
             _Sample(
@@ -854,20 +867,24 @@ class GroupKnowledge:
         只读内存里的档案；某个群重启后第一次说话时会读一次盘（每群一次），
         之后都在内存里——回复路径不会为了拼提示词反复读文件。
         """
-        if not self._cfg.enabled or not group_id:
+        if not group_id:
+            return None
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled:
             return None
         archive = self._archive(group_id, create=False)
         if archive is None or not archive.notes:
             return None
         now = self._wall()
-        notes = select_notes(archive.notes, query=query, now=now, cfg=self._cfg)
+        notes = select_notes(archive.notes, query=query, now=now, cfg=cfg)
         if not notes:
             return None
-        return render_block(notes, self._cfg, now=now) or None
+        return render_block(notes, cfg, now=now) or None
 
     def summary(self, group_id: str) -> str:
         """``/memory`` 命令的正文：记了什么、记得多少（不烧 token）。"""
-        if not self._cfg.enabled:
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled:
             return "群记忆是关着的（config.yaml 的 groupkb.enabled: false），我什么都不记。"
         archive = self._archive(group_id, create=False)
         if archive is None or not archive.notes:
@@ -902,6 +919,10 @@ class GroupKnowledge:
     def reset_admin_only(self) -> bool:
         """``/memory reset`` 是否只允许群管理员执行（由配置决定）。"""
         return bool(self._cfg.reset_admin_only)
+
+    def reset_admin_only_for(self, group_id: str) -> bool:
+        """按群判断 ``/memory reset`` 是否只允许群管理员执行。"""
+        return bool(self._cfg_for(group_id).reset_admin_only)
 
     def messages_seen(self, group_id: str) -> int:
         """该群累计观察到的消息数（观测/测试用；必要时从磁盘懒加载）。"""
@@ -1023,8 +1044,9 @@ class GroupKnowledge:
         if archive is not None:
             self._archives.move_to_end(group_id)
             return archive
+        blocked = self._cfg_for(group_id).blocked_words
         if not create:
-            loaded = self._store.load(group_id, self._cfg.blocked_words)
+            loaded = self._store.load(group_id, blocked)
             if loaded is None:
                 return None
             archive = loaded
@@ -1032,7 +1054,7 @@ class GroupKnowledge:
             self._enforce_group_limit()
             return archive
 
-        archive = self._store.load(group_id, self._cfg.blocked_words) or GroupArchive(group_id=group_id)
+        archive = self._store.load(group_id, blocked) or GroupArchive(group_id=group_id)
         self._archives[group_id] = archive
         self._enforce_group_limit()
         return archive
@@ -1045,10 +1067,11 @@ class GroupKnowledge:
 
     def _trim(self, archive: GroupArchive, now: float) -> None:
         """按时间与条数收敛记忆（写盘前调用）。"""
-        max_age = float(self._cfg.max_age_days) * 86400.0
+        cfg = self._cfg_for(archive.group_id)
+        max_age = float(cfg.max_age_days) * 86400.0
         archive.notes = [note for note in archive.notes if now - note.end_at <= max_age]
         archive.notes.sort(key=lambda item: item.end_at)
-        limit = max(1, int(self._cfg.max_notes))
+        limit = max(1, int(cfg.max_notes))
         if len(archive.notes) > limit:
             archive.notes = archive.notes[-limit:]
 
@@ -1056,19 +1079,20 @@ class GroupKnowledge:
 
     def _maybe_distill(self, group_id: str, now: float, *, ended: bool) -> None:
         """判断这次该不该归纳：够条数 + 过最小间隔 + 有 LLM + 没有在飞的同类任务。"""
-        if self._llm is None or group_id in self._inflight or self._closed:
+        cfg = self._cfg_for(group_id)
+        if not cfg.enabled or self._llm is None or group_id in self._inflight or self._closed:
             return
         bucket = self._pending.get(group_id)
         count = len(bucket) if bucket else 0
-        if count < max(3, int(self._cfg.min_messages)):
+        if count < max(3, int(cfg.min_messages)):
             return
         last = self._last_distill.get(group_id)
-        if last is not None and (now - last) < float(self._cfg.min_interval_s):
+        if last is not None and (now - last) < float(cfg.min_interval_s):
             return
-        if not ended and count < max(1, int(self._cfg.distill_every)):
+        if not ended and count < max(1, int(cfg.distill_every)):
             return
         batch = self._batch(group_id)
-        if len(batch) < max(3, int(self._cfg.min_messages)):
+        if len(batch) < max(3, int(cfg.min_messages)):
             return
         self._spawn(group_id, batch)
 
@@ -1104,7 +1128,8 @@ class GroupKnowledge:
 
     async def _distill(self, group_id: str, batch: Sequence[_Sample], log) -> None:
         """一次完整归纳：单次 LLM 调用 → 清洗合并 → 落盘 → 丢弃这批样本。"""
-        if len(batch) < max(3, int(self._cfg.min_messages)):
+        cfg = self._cfg_for(group_id)
+        if len(batch) < max(3, int(cfg.min_messages)):
             log.info(f"distill skipped reason=too_few_samples n={len(batch)}")
             return
         if self._llm is None:
@@ -1112,8 +1137,8 @@ class GroupKnowledge:
 
         started = time.monotonic()
         with billing_scope("group", group_id, "groupkb"):
-            raw = await asyncio.wait_for(self._ask(batch), timeout=float(self._cfg.timeout_s))
-        notes = parse_notes(raw, self._cfg.blocked_words)
+            raw = await asyncio.wait_for(self._ask(batch, cfg), timeout=float(cfg.timeout_s))
+        notes = parse_notes(raw, cfg.blocked_words)
         if notes is None:
             # 没读懂：**不要**丢掉样本，也不动旧记忆。一次跑偏的回答不该抹掉一段聊天。
             log.info(f"distill unparsable, keep samples chars={len(raw or '')}")
@@ -1149,9 +1174,10 @@ class GroupKnowledge:
             f"ms={int((time.monotonic() - started) * 1000)}"
         )
 
-    async def _ask(self, batch: Sequence[_Sample]) -> str:
+    async def _ask(self, batch: Sequence[_Sample], cfg: GroupKBConfig | None = None) -> str:
         """单次归纳调用：用最低思考档（这是抽取，不是创作），超时由上层 ``wait_for`` 兜。"""
         assert self._llm is not None
+        active = cfg or self._cfg
         messages = [
             ChatMessage(role="system", content=_DISTILL_SYSTEM),
             ChatMessage(role="user", content=_render_corpus(batch)),
@@ -1159,7 +1185,7 @@ class GroupKnowledge:
         response = await self._llm.complete(
             messages,
             [],
-            timeout_s=float(self._cfg.timeout_s),
+            timeout_s=float(active.timeout_s),
             # 不用 thinking=disabled：那是 DeepSeek 私有字段，别的厂商会 400。
             # low 是各家都认的最低档，语义等价于「别在这儿深想」。
             effort=EffortProfile(reasoning_effort="low"),
@@ -1229,8 +1255,9 @@ class GroupKnowledge:
         bucket = self._pending.get(group_id)
         if not bucket:
             return []
-        limit = max(5, int(self._cfg.sample_messages))
-        budget = max(500, int(self._cfg.budget_chars))
+        cfg = self._cfg_for(group_id)
+        limit = max(5, int(cfg.sample_messages))
+        budget = max(500, int(cfg.budget_chars))
         kept: list[_Sample] = []
         total = 0
         for sample in list(bucket)[:limit]:

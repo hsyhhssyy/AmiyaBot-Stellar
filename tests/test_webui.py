@@ -1539,3 +1539,75 @@ def test_delete_group_clears_blocklist(work_dir: Path) -> None:
 
     assert status == 200 and body["cleared_blocked"] is True
     assert state.blocklist.groups() == []
+
+
+# ---------------------------------------------------------------------------
+# 多段分群配置、版本冲突、观察期、工具调参与信号学习视图
+# ---------------------------------------------------------------------------
+
+
+def test_group_config_multi_section_conflict_and_self_tune_reset(work_dir: Path) -> None:
+    from stellar.config import BehaviorConfig, GroupConfigStore
+    from stellar.webui.schema import describe_group_sections
+
+    secs = describe_group_sections(tts_provider="deepseek")
+    sec_map = {item["id"]: item for item in secs}
+    assert "ambient" in sec_map and "reply" in sec_map and "tts" in sec_map
+    assert "api_key" not in {f["key"] for f in sec_map["web"]["fields"]}
+    assert "speed" not in {f["key"] for f in sec_map["tts"]["fields"]}
+
+    state = _state(_write(work_dir))
+    store = GroupConfigStore(work_dir / "group-config", BehaviorConfig())
+    state.group_config = store
+    state.observe_status = lambda gid: {
+        "active": True,
+        "seen": 4,
+        "target": 10,
+        "observe_only": False,
+    }
+
+    status, body = state.save_group_config(
+        {
+            "group": "g-multi",
+            "version": 0,
+            "set": {
+                "ambient": {"observe_follow_style": True},
+                "reply": {"max_chars": 500},
+            },
+        }
+    )
+    assert status == 200
+    assert body["version"] == 1
+    assert body["section_overrides"]["reply"] == {"max_chars": 500}
+
+    # 过期版本号 -> 409 conflict
+    status_conflict, conflict_body = state.save_group_config(
+        {"group": "g-multi", "version": 0, "set": {"reply": {"max_chars": 400}}}
+    )
+    assert status_conflict == 409
+    assert conflict_body["code"] == "conflict"
+
+    # 写入自调节状态后，通过控制台撤销应只清工具字段并保留手工字段
+    store.patch_group(
+        "g-multi",
+        set_sections={"ambient": {"cooldown_s": 900.0}},
+        self_tune={
+            "profile": {"proactive_level": 0.25},
+            "managed_fields": ["ambient.cooldown_s"],
+            "history": [{"reason": "测试", "action": "set"}],
+        },
+    )
+
+    _, detail = state.group_detail("g-multi")
+    assert detail["version"] == 2
+    assert detail["observing"]["active"] is True
+    assert detail["self_tune"]["managed_fields"] == ["ambient.cooldown_s"]
+    assert detail["effective_sections"]["reply"]["max_chars"] == 500
+    assert len(detail["group_sections"]) >= 10
+
+    status_reset, reset_body = state.reset_group_self_tune({"group": "g-multi"})
+    assert status_reset == 200 and reset_body["cleared"] is True
+    assert reset_body["section_overrides"] == {
+        "ambient": {"observe_follow_style": True},
+        "reply": {"max_chars": 500},
+    }

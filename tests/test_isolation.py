@@ -46,6 +46,7 @@ CORE_MODULES: list[str] = [
     "stellar.agent",
     "stellar.integrations.llm",
     "stellar.integrations.gemini",
+    "stellar.integrations.group_tune",
     "stellar.integrations.mcp",
     "stellar.stickers",
     "stellar.stickers.collect",
