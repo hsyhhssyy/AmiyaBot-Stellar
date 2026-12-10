@@ -200,7 +200,6 @@ def test_profiles_change_requests_rebuild() -> None:
     fresh = _settings(
         {
             "profiles": {
-                "default": "p1",
                 "items": [
                     {
                         "id": "p1",
@@ -208,12 +207,15 @@ def test_profiles_change_requests_rebuild() -> None:
                         "llm": {"provider": "deepseek", "model": "deepseek-pro"},
                     }
                 ],
+                "role_presets": [{"id": "main", "name": "主力", "roles": {"chat": "p1"}}],
+                "active": "main",
             }
         }
     )
     plan = apply_hot(current, fresh)
 
-    assert current.profiles.default == "p1"
+    assert current.active_preset_name() == "主力"
+    assert current.profiles.chat_profile() == "p1"
     assert plan.rebuild == ("profiles",)
 
 
@@ -516,7 +518,6 @@ def test_sticker_learning_uses_top_level_or_selected_profile(monkeypatch) -> Non
     built = []
     monkeypatch.setattr(app, "_build_llm", lambda cfg: built.append(cfg) or object())
     profiles = {
-        "default": "vision",
         "items": [{"id": "vision", "llm": {"provider": "openai", "model": "vision-model"}}],
     }
     settings = _settings({"profiles": profiles})
@@ -553,4 +554,34 @@ async def test_sticker_learning_enable_rebuilds_client(monkeypatch) -> None:
     assert clients[-1] is None
     assert marker in context.retired
     assert marker not in context.llms
+
+
+async def test_media_prefetch_hot_reloads_and_revalidates_group_config(tmp_path) -> None:
+    from stellar import app
+    from stellar.config import GroupConfigStore
+
+    current = _settings({"media": {"prefetch_images": True}})
+    plan = apply_hot(current, _settings({"media": {"prefetch_images": False}}))
+    assert current.behavior.media.prefetch_images is False
+    assert not plan.restart
+
+    settings = _settings({"tts": {"enabled": True, "provider": "deepseek", "api_key": "k"}})
+    context = _context(settings)
+    store = GroupConfigStore(tmp_path / "group-config", settings.behavior)
+    store.patch_group("g-tts", set_sections={"tts": {"voice_id": "stella"}})
+    context.group_config = store
+
+    fresh = _settings(
+        {
+            "tts": {
+                "enabled": True,
+                "provider": "amiya",
+                "base_url": "http://127.0.0.1:9880",
+                "ref_audio_path": "ref.wav",
+                "prompt_text": "你好",
+            }
+        }
+    )
+    await app.hot_reload(context, fresh)
+    assert "tts" not in store.override_sections("g-tts")
 

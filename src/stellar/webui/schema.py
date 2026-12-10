@@ -35,6 +35,8 @@ from stellar.config.models import (
     TTSConfig,
     WebSearchConfig,
     WebUIConfig,
+    overridable_fields,
+    overridable_sections,
 )
 
 
@@ -179,6 +181,8 @@ AMBIENT = Section(
             "observe_only",
             "只观察不发言",
         ),
+        Field("observe_follow_style", "观察期跟随群风格"),
+        Field("observe_min_messages", "观察期消息数", kind="int", min=0, unit="条"),
         Field("window_size", "旁听窗口", kind="int", min=2, unit="条"),
         Field(
             "persist",
@@ -384,6 +388,60 @@ AMBIENT = Section(
             "隐性 @ 名字",
             kind="tags",
         ),
+        Field(
+            "question_bonus_scale",
+            "为什么加成倍率",
+            kind="float",
+            min=0,
+            max=1.5,
+            step=0.05,
+            advanced=True,
+        ),
+        Field(
+            "join_score_overrides",
+            "接话信号加分覆盖",
+            kind="json",
+            advanced=True,
+        ),
+        Field("self_tune_enabled", "允许工具调参", advanced=True),
+        Field(
+            "self_tune_max_step",
+            "工具调参单步上限",
+            kind="float",
+            min=0.01,
+            max=1,
+            step=0.05,
+            advanced=True,
+        ),
+        Field(
+            "self_tune_cooldown_s",
+            "工具调参冷却",
+            kind="float",
+            min=0,
+            step=60,
+            unit="秒",
+            advanced=True,
+        ),
+        Field(
+            "self_tune_min_reporters",
+            "调参最少反馈人数",
+            kind="int",
+            min=1,
+            unit="人",
+            advanced=True,
+        ),
+    ),
+)
+
+# 系统配置里只留「进程级」的旁听参数；开口频率与时机按群配，见群聊管理页。
+AMBIENT_GLOBAL = Section(
+    id="ambient",
+    title="旁听存储",
+    fields=(
+        Field("window_size", "旁听窗口", kind="int", min=2, unit="条"),
+        Field("persist", "重启后恢复"),
+        Field("dir", "存储目录", kind="str", mono=True, advanced=True),
+        Field("max_groups", "最多旁听群数", kind="int", min=1, unit="个"),
     ),
 )
 
@@ -517,6 +575,22 @@ LLM = Section(
             advanced=True,
         ),
         Field(
+            "cache",
+            "复用提示词缓存",
+            show_if=("provider", "astraflow_gemini"),
+            advanced=True,
+        ),
+        Field(
+            "cache_ttl_s",
+            "缓存有效期",
+            kind="float",
+            min=60,
+            step=600,
+            unit="秒",
+            show_if=("provider", "astraflow_gemini"),
+            advanced=True,
+        ),
+        Field(
             "billing_cache_hit", "缓存命中输入单价",
             kind="float", min=0, step=0.000001, advanced=True, unit="元/百万 Token",
         ),
@@ -558,6 +632,8 @@ PROFILE_FIELD_KEYS: tuple[str, ...] = (
     "max_retries",
     "proxy_enabled",
     "proxy",
+    "cache",
+    "cache_ttl_s",
     "billing_cache_hit",
     "billing_cache_miss",
     "billing_output",
@@ -738,6 +814,24 @@ STYLE = Section(
             kind="lines",
             advanced=True,
         ),
+        Field("join_score_enabled", "学习接话信号加分"),
+        Field(
+            "join_score_min_samples",
+            "信号学习最小样本",
+            kind="int",
+            min=3,
+            unit="条",
+            advanced=True,
+        ),
+        Field(
+            "join_score_max_samples_per_distill",
+            "单轮信号抽样上限",
+            kind="int",
+            min=1,
+            max=30,
+            unit="条",
+            advanced=True,
+        ),
     ),
 )
 
@@ -851,7 +945,7 @@ STICKERS = Section(
         Field("learn_max_per_day", "每天学习上限", min=0, unit="张"),
         Field("send_max_per_group_hour", "每群每小时发送上限", min=0, unit="张"),
         Field("send_min_gap_s", "同群发送间隔", min=0, unit="秒"),
-        Field("learn_profile", "学习模型配置", kind="select", options_from="profiles"),
+        Field("learn_profile", "学习（打标）模型", kind="select", options_from="profiles"),
         Field("dir", "存储目录", mono=True, wide=True),
         Field("collect_exclude_groups", "不收集的群", kind="lines", wide=True),
         Field("collect_concurrency", "收集并发上限", min=1, advanced=True),
@@ -1053,7 +1147,7 @@ SECTIONS: tuple[Section, ...] = (
     REPLY,
     IMAGES,
     MEDIA,
-    AMBIENT,
+    AMBIENT_GLOBAL,
     GROUPKB,
     STYLE,
     STICKERS,
@@ -1243,6 +1337,65 @@ def describe() -> list[dict[str, Any]]:
     return payload
 
 
+def _describe_group_section_fields(
+    section_id: str, section: Section | None, allowed: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """按可覆盖字段列表生成表单字段表，未在 UI 声明的新字段自动用模型元数据兜底。"""
+    model = SECTION_MODELS.get(section_id)
+    if model is None:
+        return []
+    known = {item.key: item for item in (section.fields if section is not None else ())}
+    allowed_set = set(allowed)
+    ordered_keys = [item.key for item in (section.fields if section is not None else ()) if item.key in allowed_set]
+    seen = set(ordered_keys)
+    ordered_keys.extend(key for key in allowed if key not in seen)
+
+    payload: list[dict[str, Any]] = []
+    for key in ordered_keys:
+        if key not in model.model_fields:
+            continue
+        item = known.get(key) or Field(key, key)
+        low, high = _bounds(model.model_fields[key])
+        payload.append(
+            _field_payload(
+                f"{section_id}.{key}",
+                item,
+                resolved_kind(section_id, item),
+                low,
+                high,
+                _description(model, key),
+            )
+        )
+    return payload
+
+
+def describe_group_fields() -> list[dict[str, Any]]:
+    """群聊页的接话字段表：只列**可按群覆盖**的 ``ambient`` 字段。"""
+    return _describe_group_section_fields("ambient", AMBIENT, tuple(overridable_fields("ambient")))
+
+
+def describe_group_sections(*, tts_provider: str = "deepseek") -> list[dict[str, Any]]:
+    """群聊页的全部分群可覆盖配置段：按 ``overridable_sections()`` 自动发现并复用面板字段元数据。"""
+    section_map: dict[str, Section] = {sec.id: sec for sec in SECTIONS}
+    section_map["ambient"] = AMBIENT
+    payload: list[dict[str, Any]] = []
+    for sec_id in overridable_sections():
+        allowed = overridable_fields(sec_id, tts_provider=tts_provider)
+        if not allowed:
+            continue
+        section = section_map.get(sec_id)
+        fields = _describe_group_section_fields(sec_id, section, allowed)
+        payload.append(
+            {
+                "id": sec_id,
+                "title": section.title if section is not None else sec_id,
+                "kicker": section.kicker if section is not None else "",
+                "fields": fields,
+            }
+        )
+    return payload
+
+
 def describe_profile_fields() -> list[dict[str, Any]]:
     """模型配置弹窗的字段表（与主配置表单同构，前端复用同一套控件）。"""
     payload: list[dict[str, Any]] = []
@@ -1291,6 +1444,8 @@ __all__ = [
     "Field",
     "Section",
     "describe",
+    "describe_group_fields",
+    "describe_group_sections",
     "describe_profile_fields",
     "describe_servers",
     "field_defaults",

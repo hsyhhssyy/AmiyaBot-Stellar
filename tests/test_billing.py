@@ -34,6 +34,7 @@ def test_group_name_candidates_cover_all_date_range_options(tmp_path):
             pass
 
     result = store.query(group_by="day", filters={"channel": "direct"}, limit=1)
+    store.close()
     assert result["options"]["channel_id"] == ["group-a", "group-b", "user-a"]
     assert result["group_ids"] == ["group-a", "group-b"]
 
@@ -85,6 +86,7 @@ def test_unpriced_and_truncated_jsonl(tmp_path):
     meter = BillingMeter(store, "other", "secret", "https://example.com")
     with meter.attempt("m") as call:
         call.finish(usage={"prompt_tokens": 100, "completion_tokens": 10})
+    store.flush()
     path = next(tmp_path.glob("*.jsonl"))
     with path.open("a") as stream:
         stream.write('{"broken":')
@@ -93,3 +95,20 @@ def test_unpriced_and_truncated_jsonl(tmp_path):
     result = store.query(group_by="detail")
     assert result["requests"] == 2 and result["unpriced"] == 2
     assert Decimal(result["cost"]) == 0
+    store.close()
+
+
+def test_billing_store_async_writer_flushes_and_closes(tmp_path):
+    store = BillingStore(tmp_path)
+    meter = BillingMeter(store, "deepseek", "secret", "https://api.deepseek.com")
+    for idx in range(5):
+        with meter.attempt("deepseek-chat") as call:
+            call.finish(usage={"prompt_tokens": 100 + idx, "completion_tokens": 20})
+    # rows() 自动 flush 后台写队列
+    rows = list(store.rows())
+    assert len(rows) == 5
+    store.close()
+    # close() 后再写入降级直写且仍可查到
+    with meter.attempt("deepseek-chat") as call:
+        call.finish(usage={"prompt_tokens": 200, "completion_tokens": 10})
+    assert len(list(store.rows())) == 6

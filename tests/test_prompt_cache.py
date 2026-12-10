@@ -11,6 +11,7 @@ from stellar.agent.prompt import build_prompt_parts, build_turn_messages
 from stellar.config import BehaviorConfig, MemoryConfig
 from stellar.conversation.memory import SessionMemory
 from stellar.core.contracts import ChatMessage
+from stellar.integrations.gemini import _parse_usage as _parse_gemini_usage
 from stellar.integrations.llm import _parse_usage
 from tests.conftest import FakeLLMClient, text_response
 
@@ -101,6 +102,24 @@ async def test_agent_records_cache_hit_tokens(make_agent) -> None:
 
     call = result.llm_calls[0]
     assert (call.cache_hit_tokens, call.cache_miss_tokens) == (5600, 400)
+
+
+def test_gemini_usage_cache_tokens_are_normalized() -> None:
+    """Gemini 原生命名 ``cachedContentTokenCount`` 也要归一成同一对键。
+
+    隐式缓存这条端点不报该字段：缺键表示「不可观测」，不能写成命中 0。
+    """
+    hit = _parse_gemini_usage(
+        {
+            "promptTokenCount": 4611,
+            "candidatesTokenCount": 7,
+            "totalTokenCount": 4618,
+            "cachedContentTokenCount": 4607,
+        }
+    )
+    assert (hit["cache_hit_tokens"], hit["cache_miss_tokens"]) == (4607, 4)
+
+    assert "cache_hit_tokens" not in _parse_gemini_usage({"promptTokenCount": 4611})
 
 
 __all__ = []

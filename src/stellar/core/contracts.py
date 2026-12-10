@@ -9,8 +9,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -46,6 +47,62 @@ QUOTED_SELF_TEXT = "（引用了你上一条消息）"
 # 判定「知识库是否可用」时必须把它排除——搜索能用不代表干员数据能查到。
 WEB_TOOL_SERVER = "web"
 SYSTEM_TOOL_SERVER = "stellar_system"
+GROUP_TUNE_TOOL_SERVER = "stellar_group"
+BUILTIN_TOOL_SERVERS: frozenset[str] = frozenset(
+    {WEB_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
+)
+
+
+@dataclass(frozen=True)
+class ToolCallContext:
+    """一次工具调用期间的当前会话上下文（禁止由模型参数越权指定群）。"""
+
+    channel: str = "public"
+    channel_id: str = ""
+    user_id: str = ""
+    is_admin: bool = False
+
+
+_TOOL_CTX: ContextVar[ToolCallContext | None] = ContextVar("tool_call_context", default=None)
+
+
+def tool_context_now() -> ToolCallContext:
+    """读取当前协程的工具调用上下文。"""
+    return _TOOL_CTX.get() or ToolCallContext()
+
+
+@contextmanager
+def tool_call_scope(
+    channel: str,
+    channel_id: str,
+    *,
+    user_id: str = "",
+    is_admin: bool = False,
+) -> Iterator[None]:
+    """在 Agent 单次运行期间绑定会话上下文。"""
+    token = _TOOL_CTX.set(
+        ToolCallContext(
+            channel=str(channel or "public"),
+            channel_id=str(channel_id or ""),
+            user_id=str(user_id or ""),
+            is_admin=bool(is_admin),
+        )
+    )
+    try:
+        yield
+    finally:
+        _TOOL_CTX.reset(token)
+
+
+@dataclass(frozen=True)
+class TTSParams:
+    """单次语音合成的可覆盖参数（留空表示使用客户端默认值）。"""
+
+    voice_id: str | None = None
+    voice_source: str | None = None
+    language: str | None = None
+    speed: float | None = None
+    max_chars: int | None = None
 
 
 @dataclass
@@ -119,6 +176,9 @@ class LLMResponse:
     endpoint: str = ""  # 端点主机名：完整 URL 可能带查询串里的凭据
     attempts: int = 0  # 实际发出的请求次数，>1 表示重试过
     request: dict[str, Any] = field(default_factory=dict)  # 请求参数摘要（不含消息正文）
+    # 原始 HTTP 报文（URL / 状态码 / 头 / 体，凭据已打码）。只有采到才填：
+    # 排障时「发给谁、返回了 401 还是 200、体里写了什么」是解析后的字段答不了的。
+    wire: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -142,11 +202,17 @@ class MCPToolInfo:
 
 @dataclass
 class ToolResult:
-    """工具调用结果（text 已归一化为纯文本）。"""
+    """工具调用结果（text 已归一化为纯文本）。
+
+    ``wire`` 是这次调用的原始报文：MCP 走官方 SDK，能拿到的是 JSON-RPC 级信息
+    （服务端地址、方法、参数、结果、耗时），不是 HTTP 头——不要为了「看起来完整」
+    去编造层里拿不到的东西。
+    """
 
     text: str
     is_error: bool = False
     raw: Any = None
+    wire: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -346,7 +412,7 @@ class ReplyChannel(Protocol):
 class TTSClient(Protocol):
     """语音合成契约（实现见 ``stellar.integrations.tts``）。"""
 
-    async def synthesize(self, text: str) -> bytes | None:
+    async def synthesize(self, text: str, *, params: TTSParams | None = None) -> bytes | None:
         """把一段文字合成为 wav 字节。
 
         失败（超时、平台拒绝、网络错误）返回 ``None`` 而不是抛异常：调用方
@@ -408,13 +474,36 @@ class ImagePrefetcher(Protocol):
         ...
 
 
+@runtime_checkable
+class TraceSink(Protocol):
+    """一次运行的事件出口（控制台的回复记录）。
+
+    为什么用回调而不是直接传 ``ReplyJournal``：Agent 属于推理层，不该知道记录
+    存在哪儿、怎么落盘。实现必须**同步、绝不抛异常**——打点失败不能影响一次回复。
+    """
+
+    def __call__(
+        self,
+        stage: str,
+        name: str,
+        *,
+        summary: str = "",
+        level: str = "info",
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        """记一个事件；``name`` 是机器可读的事件名，``summary`` 是一行说明。"""
+        ...
+
+
 __all__ = [
     "AT_ONLY_TEXT",
+    "BUILTIN_TOOL_SERVERS",
     "Button",
     "ChannelKind",
     "ChatMessage",
     "EffortProfile",
     "FaceEmoji",
+    "GROUP_TUNE_TOOL_SERVER",
     "ImageFetcher",
     "ImagePrefetcher",
     "InteractionResponder",
@@ -427,15 +516,21 @@ __all__ = [
     "RequestContext",
     "Role",
     "STICKER_ONLY_TEXT",
+    "SYSTEM_TOOL_SERVER",
     "ServerProbe",
     "StickerFingerprint",
     "StickerRenderer",
     "TTSClient",
+    "TTSParams",
     "ToolCall",
+    "ToolCallContext",
     "ToolProvider",
     "ToolResult",
     "ToolSession",
     "ToolSpec",
+    "TraceSink",
     "VOICE_ONLY_TEXT",
     "WEB_TOOL_SERVER",
+    "tool_call_scope",
+    "tool_context_now",
 ]

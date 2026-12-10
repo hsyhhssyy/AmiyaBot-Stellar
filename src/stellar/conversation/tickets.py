@@ -64,11 +64,24 @@ class ButtonTicketStore:
         cfg: ReplyConfig,
         clock: Callable[[], float] = time.monotonic,
         max_entries: int = DEFAULT_MAX_TICKETS,
+        cfg_of: Callable[[str], ReplyConfig] | None = None,
     ) -> None:
         self._cfg = cfg
+        self._cfg_of = cfg_of
         self._clock = clock
         self._max_entries = max(1, int(max_entries))
         self._tickets: OrderedDict[str, ButtonTicket] = OrderedDict()
+
+    def _cfg_for(self, session_key: str) -> ReplyConfig:
+        if self._cfg_of is None:
+            return self._cfg
+        parts = session_key.split(":", 2)
+        if len(parts) >= 2 and parts[0] in ("group", "ambient") and parts[1]:
+            try:
+                return self._cfg_of(parts[1])
+            except Exception:
+                return self._cfg
+        return self._cfg
 
     # ---------- 写 ----------
 
@@ -79,7 +92,7 @@ class ButtonTicketStore:
             return None
 
         now = self._clock()
-        ttl = float(self._cfg.button_ttl_s)
+        ttl = float(self._cfg_for(key).button_ttl_s)
         ticket = ButtonTicket(
             session_key=key,
             owner_id=(owner_id or "").strip(),

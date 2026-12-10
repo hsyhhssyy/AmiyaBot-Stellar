@@ -26,6 +26,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from stellar.config import ServerConfig
+from stellar.core import wire
 from stellar.core.contracts import MCPToolInfo, ProbeReport, ServerProbe, ToolResult, ToolSession
 from stellar.core.errors import MCPUnavailable
 from stellar.core.logging import get_logger
@@ -255,17 +256,74 @@ class _McpToolSession:
         arguments: dict[str, Any],
         timeout_s: float,
     ) -> ToolResult:
-        """在给定连接上执行一次工具调用并归一化结果。"""
-        result = await asyncio.wait_for(
-            client.call_tool(name, arguments, read_timeout_seconds=timeout_s),
-            timeout_s + 1,
-        )
+        """在给定连接上执行一次工具调用并归一化结果。
+
+        MCP 走官方 SDK，拿不到 HTTP 头（也不该为了「看起来完整」去编造），
+        但 JSON-RPC 那一层是齐的：地址、方法、参数、结果、耗时。
+        """
+        started = time.monotonic()
+        try:
+            result = await asyncio.wait_for(
+                client.call_tool(name, arguments, read_timeout_seconds=timeout_s),
+                timeout_s + 1,
+            )
+        except Exception as exc:  # 失败也要能回看「发给谁、什么方法」
+            wire.attach(
+                exc,
+                self._wire(
+                    name,
+                    arguments,
+                    status="failed",
+                    ms=int((time.monotonic() - started) * 1000),
+                    error=type(exc).__name__,
+                ),
+            )
+            raise
         text = _normalize_text_blocks(getattr(result, "content", None) or [])
         if not text:
             structured = getattr(result, "structured_content", None)
             if structured:
                 text = json.dumps(structured, ensure_ascii=False)
-        return ToolResult(text=text, is_error=bool(getattr(result, "is_error", False)), raw=result)
+        is_error = bool(getattr(result, "is_error", False))
+        return ToolResult(
+            text=text,
+            is_error=is_error,
+            raw=result,
+            wire=self._wire(
+                name,
+                arguments,
+                status="error" if is_error else "ok",
+                ms=int((time.monotonic() - started) * 1000),
+                chars=len(text),
+                result=text,
+            ),
+        )
+
+    def _wire(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        status: str,
+        ms: int,
+        error: str = "",
+        chars: int = 0,
+        result: str = "",
+    ) -> dict[str, Any]:
+        """这次工具调用的原始报文（JSON-RPC 级）。"""
+        size, body = wire.clip_text(result)
+        return {
+            "protocol": "mcp",
+            "method": "tools/call",
+            "server": self.server,
+            "url": wire.safe_url(str(getattr(self._server, "url", "") or "")),
+            "params": {"name": name, "arguments": arguments},
+            "status": status,
+            "ms": ms,
+            "error": error,
+            "result_chars": chars or size,
+            "result": body,
+        }
 
     async def _call_with_new_session(
         self,

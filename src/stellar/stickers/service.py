@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from stellar.config.models import StickerConfig
@@ -41,21 +41,33 @@ UPDATE_EMPTY = "empty"
 
 class StickerService:
     def __init__(self, cfg: StickerConfig, *, llm: LLMClient | None,
-                 renderer: StickerRenderer | None, fetch: FetchBytes) -> None:
+                 renderer: StickerRenderer | None, fetch: FetchBytes,
+                 cfg_of: Callable[[str], StickerConfig] | None = None) -> None:
         self._cfg = cfg
+        self._cfg_of = cfg_of
         self._renderer = renderer
         self._store = StickerStore(cfg.dir)
         self._picker = StickerPicker(self._store)
         self._learner = StickerLearner(self._store, lambda: self._cfg, llm)
         self._collector = StickerCollector(self._store, renderer=renderer, fetch=fetch, get_config=lambda: self._cfg,
-                                           queue_available=self._learner.room, enqueue=self.enqueue)
+                                           queue_available=self._learner.room, enqueue=self.enqueue,
+                                           cfg_of=self._cfg_of)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._flush_task: asyncio.Task[None] | None = None
 
+    def _cfg_for(self, group_id: str = "") -> StickerConfig:
+        if self._cfg_of is None or not group_id:
+            return self._cfg
+        try:
+            return self._cfg_of(group_id)
+        except Exception:
+            return self._cfg
+
     @classmethod
     def build(cls, cfg: StickerConfig, *, llm: LLMClient | None,
-              renderer: StickerRenderer | None, fetch: FetchBytes) -> StickerService:
-        return cls(cfg, llm=llm, renderer=renderer, fetch=fetch)
+              renderer: StickerRenderer | None, fetch: FetchBytes,
+              cfg_of: Callable[[str], StickerConfig] | None = None) -> StickerService:
+        return cls(cfg, llm=llm, renderer=renderer, fetch=fetch, cfg_of=cfg_of)
 
     async def start(self) -> None:
         if self._loop is not None:
@@ -113,18 +125,19 @@ class StickerService:
             self._collector.observe(ctx)
 
     def block(self, group_id: str) -> tuple[str, tuple[str, ...]] | None:
-        return self._picker.block(group_id, self._cfg)
+        return self._picker.block(group_id, self._cfg_for(group_id))
 
     def resolve(self, token: str, group_id: str) -> Sticker | None:
-        return self._picker.resolve(token, group_id, self._cfg)
+        return self._picker.resolve(token, group_id, self._cfg_for(group_id))
 
-    def send_path(self, sticker: Sticker) -> str:
+    def send_path(self, sticker: Sticker, *, group_id: str = "") -> str:
+        cfg = self._cfg_for(group_id)
         with self._store.lock:
             current = self._store.get(sticker.id)
             if current is None or current.status != READY:
                 return ""
             original = self._store.path(sticker.id)
-            if not self._cfg.send_still and sticker.ext in _DIRECT_EXTS:
+            if not cfg.send_still and sticker.ext in _DIRECT_EXTS:
                 return original
             if still := self._store.path(sticker.id, still=True):
                 return still
@@ -141,7 +154,7 @@ class StickerService:
         return original
 
     def allow(self, group_id: str) -> bool:
-        return self._picker.allow(group_id, self._cfg)
+        return self._picker.allow(group_id, self._cfg_for(group_id))
 
     def mark_offered(self, group_id: str, ids: Sequence[str]) -> None:
         self._store.offered(tuple(ids))

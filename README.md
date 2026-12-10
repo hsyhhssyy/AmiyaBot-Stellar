@@ -18,7 +18,7 @@
 - **群风格**：在一个群待久了，说话方式慢慢贴近这个群，只学语气、不学立场。
 - **群记忆**：记下群里聊过的事，下次问「上次那个活动」能接得上。只存归纳结果，不存原始消息。
 - **表情包**：收集群里的动画表情，用多模态模型打标签后按需发送。
-- **多套模型**：给不同的群绑定不同的模型，并按顺序兜底。
+- **多套模型**：模型预设 + 角色组合；给不同的群绑定不同的组合，并按顺序兜底。
 - **可选**：联网搜索（DeepSeek）、语音合成（DeepSeek / 自建 GPT-SoVITS / IndexTTS）。默认都关。
 
 ## 快速开始
@@ -61,6 +61,8 @@ make logs
 |---|---|
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 安装、部署、控制台、排障 |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | `config.yaml` 全字段与默认值 |
+| [`docs/MODELS.md`](docs/MODELS.md) | 模型预设、角色组合与群绑定 |
+| [`docs/CACHING.md`](docs/CACHING.md) | Gemini 显式缓存：开关、生命周期、成本判断 |
 | [`docs/BEHAVIOR.md`](docs/BEHAVIOR.md) | 触发、旁听、输出、按钮、图片与语音、群风格、群记忆、联网搜索 |
 | [`docs/STICKER.md`](docs/STICKER.md) | 表情包：收集、学习、发送 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 术语、分层、模块、处理链路、契约 |

@@ -58,14 +58,17 @@ class LoopGuard:
         *,
         addressed: bool,
         now: float,
+        limit: int | None = None,
     ) -> bool:
         """记一条消息，返回是否应当静默丢弃。
 
         Args:
             addressed: 这条消息是不是在**点名**（@ / 引用 / 叫名字）。
                 非点名的发言只用来判断「有没有第三方插话」，不参与计数。
+            limit: 本群生效的连续点名上限（留空用全局默认）。
         """
-        if not self._limit:
+        effective_limit = self._limit if limit is None else max(0, int(limit))
+        if not effective_limit:
             return False
 
         cached = self._seen.get(message_id)
@@ -86,7 +89,7 @@ class LoopGuard:
             self._streaks[channel_id] = streak
         streak.count += 1
         streak.at = now
-        return self._remember(message_id, streak.count >= self._limit)
+        return self._remember(message_id, streak.count >= effective_limit)
 
     def reset(self, channel_id: str = "") -> None:
         """清掉某个群（或全部）的计数；换会话 / 测试用。"""

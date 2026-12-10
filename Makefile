@@ -10,6 +10,7 @@
 #   make down     停止（命名卷保留日志与资源）
 #   make clean    深度清理：悬空镜像 + 全部构建缓存（下次构建会变慢）
 #   make df       看磁盘占用
+#   make deploy   发布到线上：push + 远端 git 拉取 + 重建 + 自检
 #
 # 为什么要清理：每次构建都会生成新的 amiya-bot-stellar:latest，旧镜像失去 tag
 # 变成 <none>，BuildKit 缓存也随构建次数增长。docker compose 没有构建后钩子，
@@ -31,7 +32,7 @@ PROXY_ARGS = $(if $(PROXY),--build-arg HTTP_PROXY=$(PROXY) --build-arg HTTPS_PRO
 PRUNE = docker image prune -f | tail -1; \
         docker builder prune -f --keep-storage $(CACHE_KEEP) | tail -1
 
-.PHONY: up build prune logs restart down clean df
+.PHONY: up build prune logs restart down clean df deploy
 
 up:
 	docker compose build $(PROXY_ARGS)
@@ -53,6 +54,10 @@ restart:
 
 down:
 	docker compose down
+
+# 发布到线上（服务器目录是 git 检出，不是本机镜像）：push → 远端 pull → 重建 → 自检
+deploy:
+	./scripts/deploy.sh
 
 clean:
 	docker image prune -f

@@ -32,12 +32,13 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 | 顺序 | 段 | 什么时候会打开它 |
 |---|---|---|
 | 1 | `secrets` | 只填一次：QQ 的 AppID / AppSecret |
-| 2 | `llm` | **默认模型**：换模型、换厂商、换 key、调思考档位；在控制台「模型配置」页维护 |
-| 2.1 | `profiles` | 多套**模型配置**：给指定群换一套 AI（可选；不配就全部走 `llm`） |
+| 2 | `llm` | **默认模型**：所有路由的最后一道网；换模型、换厂商、换 key、调思考档位 |
+| 2.1 | `profiles` | **模型预设 + 角色组合 + 群绑定**：在控制台「模型配置 / 群聊管理」两页维护（可选；不配就全部走 `llm`） |
 | 3 | `mcp` | 只填一次：知识库地址与鉴权 |
 | 4–5 | `web` / `tts` | 开可选外部服务时 |
 | 6–9 | `bot` / `reply` / `images` / `media` | 调触发与输出形态 |
-| 10–12 | `ambient` / `style` / `groupkb` | 调「什么时候说话、学不学群风格、记不记事」 |
+| 10 | `ambient` | 调「什么时候说话」。开口频率与时机按群配，见 §ambient |
+| 11–12 | `style` / `groupkb` | 调「学不学群风格、记不记事」 |
 | 13–17 | `agent` / `memory` / `concurrency` / `logging` / `webui` | 排障与容量 |
 | 18 | `stickers` | 调群聊表情的收集、学习和发送 |
 
@@ -80,8 +81,9 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 ## llm（默认模型）
 
-**默认模型的字段都在这一段**：账号、模型名、端点、思考档位、重试、代理都在这里。
-控制台的「模型配置」页提供默认模型卡；系统配置页不再显示这一段。控制台只放常用字段，
+**这一段就是「默认模型配置」**：账号、模型名、端点、思考档位、重试、代理都在这里。
+它在控制台「模型配置」页顶部的「默认模型配置」卡里编辑（点「编辑」），其他页面不显示这一段。
+只有这一处能决定默认模型，模型预设不能替代它。控制台只放常用字段，
 `retry_base_s` / `join_*` / `stop_sequences` / `extra_body` 等高级项仍可直接写 YAML。
 
 | 字段 | 默认 | 说明 |
@@ -168,6 +170,8 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 - MCP 工具参数里的 `additionalProperties` / `$schema` 这类键会被裁掉——Gemini 的 Schema
   只认 OpenAPI 3.0 子集，多一个键整个请求 400。
 - 图片：data URL 走 `inlineData`，公网 URL 走 `fileData`（mime 按后缀猜，未知按 `image/jpeg`）。
+- 缓存：`cache: true` 时把稳定段建成显式缓存，后续请求只带 `cache_id`。它与 `tools` 互斥，
+  所以只对无工具调用生效；怎么开、什么时候失效见 [`CACHING.md`](CACHING.md)。
 
 `llm.base_url` 填了就覆盖上表（自建网关 / 私有化部署）。发不发 `thinking` 完全由 provider 决定。
 
@@ -207,55 +211,65 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 生效确认看启动日志的 `llm provider=... base=... proxy=...` 与 `config loaded model=... effort=...`。
 
-## profiles（模型配置）
+## profiles（模型预设 + 角色组合）
 
-给不同群用不同的 AI：一个群可以绑**多套模型并按顺序兜底**，其他群不受影响。**默认是顶层
-`llm`，除非 `profiles.default` 指向某个模型配置**；绑定只对群聊生效，私聊与频道走默认。
+三层各管一件事：`items` 只放**模型参数**，`role_presets` 把角色指到某个模型，
+`bindings` 决定**哪个群用哪套组合**。没配任何组合时全部走默认模型（`llm` 段）；绑定只对群聊生效，
+私聊与频道走「默认组合」。
 
 ```yaml
 profiles:
-  # 默认用哪套；留空 = 顶层 llm。只能写 items 里存在的 id
-  default: "p1"
-  items:
-    - id: "p1"                 # 绑定与默认选择都靠它；不能有空白，最长 32 字符
+  items:                       # 模型预设：只有参数，不含「谁用它」
+    - id: "p1"                 # 组合与绑定都靠它；不能有空白，最长 32 字符
       name: "便宜模型"          # 显示名；留空时界面用 id
       llm:
         provider: deepseek
-        # 留空 = 复用顶层 llm.api_key：同厂商换模型时只改 model
+        # 留空 = 复用默认模型的 api_key：同厂商换模型时只改 model
         api_key: ""
         model: "deepseek-chat"
         temperature: 0.7
-    - id: "p2"
-      name: "群友专用"
+    - id: "p3"
+      name: "AstraFlow"
       llm:
-        provider: openai
-        api_key: "sk-..."       # 独立 key
-        model: "gpt-4o-mini"
-  bindings:
+        provider: astraflow_gemini
+        model: "gemini-3.8-flash"
+  role_presets:                # 角色组合：一套模型搭配
+    - id: "main"
+      name: "AstraFlow 主力"
+      roles:
+        chat: "p3"             # 群友看得见的回复
+        join_prefilter: "p1"   # 接话前判断"要不要开口"，用户看不见
+  active: "main"               # 进程生效的组合：未绑定群与后台调用用它
+  bindings:                    # 群 → 一套角色组合
     # 控制台下拉只列「群风格」已经记录过的群；手写时可填任意真实群 id。
-    # profiles 是有序兜底链：前面的模型调用失败就用下一档。
     - group: "B1A2C3D4..."
-      profiles: ["p2", "p1"]
+      preset: "main"
 ```
 
 规则与边界：
 
-- `bindings[].profiles` 按顺序尝试，**链尾自动补默认模型**（不用写，写了也不重复）。
+- 组合里的角色值是**模型预设 id**，不是模型名；指向不存在的 id 启动直接报错。
+  为什么按角色拆、新增一个角色要改哪里，见 [`MODELS.md`](MODELS.md)。
+- 角色留空 = 沿用上一层：群绑的组合没写的角色，用「默认组合」里的那一项；
+  默认组合也没写，就用默认模型。所以一套组合只写 `chat` 也能拿去绑群。
+- `bindings[].presets` 按顺序尝试，**链尾自动补默认模型**（不用写，写了也不重复）。
   只兜模型侧故障（`llm_error` / `llm_timeout`）；工具不可用、整轮超时换模型也救不了。
-- 单值写法 `profile: "p2"` 也能读，等价于 `profiles: ["p2"]`；保存时统一写成 `profiles`。
-- `items[].llm` 是完整的 `LLMConfig`。对话按群绑定选择，风格归纳、群记忆与灰区判官使用默认模型。表情学习单独选择一个配置，见 [`stickers`](#stickers)。搜索与语音使用各自的专用配置。
-- `api_key` 留空继承顶层；`base_url` **不继承**，留空就按该组自己的 `provider` 取默认端点。
+- 兜底档只影响「对话失败后换一档」，不参与角色派发——后台调用没有重试链。
+- `active` 只影响进程级：未绑定群、接话预筛、表情打标的默认来源。留空 = 默认模型。
+- `items[].llm` 是完整的 `LLMConfig`。群记忆与灰区判官跟随「默认组合」的 `chat`。
+  表情包打标**不在组合里**：它固定读 `stickers.learn_profile`（全局唯一，不跟群换）。
+  搜索与语音使用各自的专用配置。
+- `api_key` 留空继承默认模型；`base_url` **不继承**，留空就按该组自己的 `provider` 取默认端点。
   「DeepSeek 的地址 + OpenAI 的模型」这种组合请显式填 `base_url`。
-- `model` 必填；`api_key` 与顶层至少有一个非空。
-- `id` 唯一，`bindings[].group` 唯一（一个群只写一条，兜底顺序填进它的 `profiles`）；
-  链里同一套不能重复。绑定到不存在的 id 启动直接报错。
-- 控制台的群绑定下拉只列**群风格已记录的群**（避免手填错 openid）；YAML 本身不限制
-  `group`，手工维护时仍可填写任意真实群 id。
-- `default` 留空 = 用顶层 `llm`。
-- 顶层 `llm` 仍是必填（`api_key` / `model`）：它是所有兜底链的最后一档，配了模型配置也不能把这一段清空。
-- 模型配置只对「出现在某条兜底链里」的群建客户端；没被引用的组不占连接池。
-- 控制台「模型配置」页保存会整段重写本段，段外注释不受影响。
-- 启动日志会逐条打 `llm profile=<id> ... key=own|inherit` 与
+- `model` 必填；`api_key` 与默认模型至少有一个非空。
+- `id` 唯一（模型预设与组合各自唯一），`bindings[].group` 唯一；链里同一套不能重复。
+  指向不存在的 id 启动直接报错。
+- 顶层 `llm` 仍是必填（`api_key` / `model`）：它是所有路由的最后一档，配了组合也不能清空。
+- 只给「被默认组合或群绑定组合引用到」的模型预设建客户端；没被引用的不占连接池。
+- 控制台「模型配置 / 群聊管理」页保存会整段重写本段，段外注释不受影响。
+- 旧写法（`default` / `roles` / `bindings[].profiles`）读进来会折成组合再解析，
+  行为不变；在控制台保存一次即写回新结构。
+- 启动日志会逐条打 `llm chat=<组合里的模型> preset=<组合名> ... default=<默认模型>` 与
   `group ai bindings=<群>-><档1>/<档2>`，确认某个群到底按什么顺序兜底就看这两行。
   每次切档还会打 `fallback from profile=... reason=llm_timeout next=...`。
 
@@ -334,10 +348,29 @@ profiles:
 
 整段关掉（`enabled: false`）就退回「只回 @」的老行为。参数语义见 `docs/BEHAVIOR.md` 第 5 节。
 
+**这里的值是全局默认，不是每个群的最终值。** 控制台「群聊管理」页支持对全部非 `global_only` 的配置段按群覆盖，
+覆盖数据存在 `data/group-config/<sha256(openid)[:16]>.json`（含 `version` 乐观锁、`sections` 覆盖及 `self_tune` 状态）：
+生效顺序是内置默认 → 全局 `config.yaml` → 该群覆盖，私聊与频道直接使用全局配置。删掉字段
+（或在控制台点「恢复继承」）即回到继承，显式 `false` / `0` / `""` / `[]` 会正确覆盖全局；列表整体替换不合并。
+
+除 `llm` 与 `mcp` 整段外，各配置段中被标为 `global_only` 的字段（例如进程级存储目录、缓存大小、`api_key`、`tts.provider` 等）
+禁止按群覆盖。未在 `ambient` 表单独列出的字段均在模型定义处通过 `json_schema_extra={"global_only": True}` 统一声明，
+新字段默认自动加入可覆盖列表与控制台表单：
+
+| 只在全局 | 原因 |
+|---|---|
+| `window_size` | 旁听窗口是缓冲实例的容量，按群改要重建缓冲 |
+| `persist` / `dir` | 落盘位置在装配时绑定，热重载也无法改 |
+| `max_groups` | 状态表上限是进程级的 |
+
+其余可覆盖字段由 `config/models.py::overridable_fields` 自动派生，保存时统一走与启动期同一套交叉校验。
+
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 旁听开关；**不影响**叫名字触发 |
 | `observe_only` | `true` | 观察档：只记 `would_join` 不发言。接新群先跑一段时间 |
+| `observe_follow_style` | `false` | 观察期联动：开启且 `observe_min_messages=0` 时，自动复用 `style.min_messages` 作为本群观察期条数 |
+| `observe_min_messages` | `0` | 观察期暂停门槛：到达前照常旁听与学习，仅暂停普通接话与「回我」；0 = 关闭，优先级高于联动开关 |
 | `window_size` | `30` | 每群旁听条数 |
 | `persist` | `true` | 重启后恢复旁听窗口（每群一个 JSON，存原始群消息） |
 | `dir` | `data/ambient` | 存档目录（容器里要在 `data` 卷下） |
@@ -370,6 +403,12 @@ profiles:
 | `budget_s` | `25` | 主动路径总预算；超时直接放弃，绝不发错误文案 |
 | `reply_window_s` | `120` | 「回我」判定窗口 |
 | `names` | `阿米娅 / amiya / 兔兔` | 隐性 @ 的名字表；改完跑 `tests/test_summon.py` |
+| `question_bonus_scale` | `1.0` | 「为什么/为啥」学习加成缩放倍率（0–1.5，0 = 关闭该项加分） |
+| `join_score_overrides` | `{}` | 手工覆盖指定信号（如 `why_question`）的主动接话加分，优先级高于学习值 |
+| `self_tune_enabled` | `false` | 是否允许群内通过内置工具 `stellar_group` 按 0–1 抽象档位调整本群发言倾向 |
+| `self_tune_max_step` | `0.25` | 工具单次调参最大步长 |
+| `self_tune_cooldown_s` | `1800` | 同群两次工具调参的冷却时间（秒） |
+| `self_tune_min_reporters` | `2` | 非管理员反馈达成一致所需的最少群友人数 |
 
 阈值越高越保守：`0.5` 以上基本只接明确的提问。
 
@@ -396,6 +435,9 @@ profiles:
 | `timeout_s` | `40` | 单次归纳超时；失败保留旧档案 |
 | `max_groups` | `50` | 档案数量上限，按最久未更新淘汰（内存与磁盘同时收敛） |
 | `blocked_words` | 内置表 | 命中即整条丢弃。**显式配置会替换内置表**（不合并），要补就写全 |
+| `join_score_enabled` | `true` | 是否随风格归纳搭便车学习每群接话信号分值（不增加额外模型调用） |
+| `join_score_min_samples` | `12` | 学习分值生效所需的最少有效样本数 |
+| `join_score_max_samples_per_distill` | `12` | 单轮归纳最多附带评估的信号样本数 |
 
 容易踩的点：
 
@@ -436,6 +478,9 @@ profiles:
 | `min_score` | `0.15` | 相关性门槛（0–1） |
 | `reset_admin_only` | `true` | `/memory reset` 仅群管理员可用：群共享记忆不能谁都能抹掉 |
 | `blocked_words` | 内置表 | 命中即整条丢弃。**显式配置会替换内置表**（不合并），要补就写全 |
+| `join_score_enabled` | `true` | 是否随风格归纳搭便车学习每群接话信号分值（不增加额外模型调用） |
+| `join_score_min_samples` | `12` | 学习分值生效所需的最少有效样本数 |
+| `join_score_max_samples_per_distill` | `12` | 单轮归纳最多附带评估的信号样本数 |
 
 容易踩的点：
 
@@ -468,7 +513,7 @@ profiles:
 | `collect_dup_color` | `8` | 48 个颜色分量的平均绝对差上限，范围 0–255 |
 | `collect_dup_aspect` | `0.05` | 宽高比相对差上限，范围 0–1 |
 | `learn_enabled` | `true` | 自动学习开关。关闭时保留待学习记录 |
-| `learn_profile` | `""` | 多模态模型的 `profiles.items[].id`。空字符串或 `null` 使用顶层 `llm`，跳过 `profiles.default` 和群绑定。未知 ID 会使学习暂停 |
+| `learn_profile` | `""` | 打标用的 `profiles.items[].id`（多模态模型）。空字符串或 `null` 用默认模型。全局唯一：不受角色组合与群绑定影响。未知 ID 会使学习暂停 |
 | `learn_timeout_s` | `40` | 单张学习超时秒数，必须大于 0 |
 | `learn_queue_limit` | `200` | 学习队列上限，至少为 1 |
 | `learn_max_per_hour` | `30` | 最近一小时学习调用上限，0 表示不发起调用。控制台手动「重新学习 / 全部重学」的批次**不受**此上限约束（队列排空后恢复） |
@@ -593,6 +638,9 @@ npm --prefix frontend run build
 ```
 
 - 路由是 hash（`#/config`），刷新保持当前视图。主题默认跟随系统，也可手动切换，选择存在 `localStorage`。
+- 「群聊管理」是群级配置的唯一入口：左侧群列表，右侧是群档案（`/v2/groups/{openid}/info`
+  与 `/bot_state`）加四个页签——接话配置（含模型组合）、群风格、群知识库、用户屏蔽。
+  群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
 - 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项默认用分段按钮、
   更多选项或 `dropdown=True`（如语音合成方式的长选项名）用下拉，避免控件超出列宽；
   `tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
@@ -608,6 +656,26 @@ npm --prefix frontend run build
   再在 `webui/schema.py` 对应段加一行 `Field(...)`。出现新的 `kind` 时在 `core.js` 的 `StField` 里加一个分支。
 - 静态资源带 ETag（`no-cache` + 304）与 `Vary: Accept-Encoding`；vendor 同时提供 `.gz`，
   由服务端按请求头决定发哪份。
+- **外壳锁一屏**：`body` 与 `main` 都不滚动，滚动只发生在各视图自己的列表与表格里。
+  新增视图时根节点要带 `class="view"`（或 `view-scroll`），并用 `flex: 1; min-height: 0`
+  圈出内部滚动区，否则内容会被裁掉。已有的滚动区：`.view-scroll`、`.list-scroll`、
+  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.bill-table`。
+- **控制台首屏**是「状态 + 体检 + 指标 + 趋势 + 活动」一屏：`/api/dashboard` 给运行态、聚合
+  与累计费用，延迟趋势与状态条另取 `/api/records?limit=120`（只画最近 40 条），两者同频轮询。
+  状态条右侧四项读数（并发、会话、最近活动、总费用）排 2×2；总费用来自 `billing` 段的
+  全量求和与今日值，服务端缓存 30 秒，不为 5 秒轮询反复扫账单。
+  阈值与图表尺寸在 `views/dashboard.js` 顶部常量区，配色只取 `console.css` 的变量；
+  图表坐标固定 720×168，靠 `preserveAspectRatio` 拉伸，所以只画线与面、不画圆点。
+  三排卡片的高度按「首行体检、末行三卡、中间图表吃剩余」分配，卡片变矮时列表自己滚。
+- **费用页**顶部只有一行筛选：日期范围、聚合方式、API Key、渠道常驻，其余维度收进
+  「更多筛选」；统计行与分页同排，表格用 Naive 的 `flex-height` 占满剩余高度并自己滚动。
+- **事件详情按类型分块**：长文本（提示词 / 正文 / 工具回填）先显示；`http` / `wire`
+  这类报文拆成「请求 / 响应 / 尝试记录」三块；其余对象各自成块；最后才是标量字段。
+  折叠行右侧的 `HTTP 200` 是这一轮的实际状态码。
+- **回复记录页**按事件流组织（结构见 `ARCHITECTURE.md` §一次群消息的处理）：详情有
+  时间线 / 消息 / 上下文 / 原始四个页签。新增打点用 `core.journal.event(rec, stage, name, ...)`，
+  `stage` 与 `name` 用短名（前端按 `stage` 过滤、按级别高亮），给人读的说明只放 `summary`；
+  单步的输入输出放 `data`，键名保持稳定。打点是旁路，任何异常都由 `event` 内部吞掉。
 
 ### 界面文案
 

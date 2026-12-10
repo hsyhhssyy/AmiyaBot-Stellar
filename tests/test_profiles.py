@@ -1,10 +1,11 @@
-"""模型配置：多套模型、默认选择、群绑定，以及控制台的读写边界。
+"""模型配置：模型预设、角色组合、群绑定，以及控制台的读写边界。
 
-锁住三条性质：
+锁住四条性质：
 
 1. 不配 ``profiles`` 时默认就是顶层 ``llm``；
-2. 路由只认群聊，绑定失效/未绑定都退回默认，绝不出现「这个群没有模型」；
-3. 控制台整段重写 ``profiles``，段外注释逐字节不变，密钥只以掩码出现。
+2. 路由只认群聊，绑定失效/未绑定都退回生效组合，绝不出现「这个群没有模型」；
+3. 旧写法（``default`` / ``roles`` / 群绑模型预设）读进来就折成新结构，行为不变；
+4. 控制台整段重写 ``profiles``，段外注释逐字节不变，密钥只以掩码出现。
 """
 
 from __future__ import annotations
@@ -19,8 +20,16 @@ import pytest
 import yaml
 
 from stellar.agent.pool import AgentPool
-from stellar.config import LLMConfig, ProfilesSection, Settings, check_config, check_profiles, load_settings
-from stellar.config.models import LLMProfile
+from stellar.config import (
+    LLMConfig,
+    ProfilesSection,
+    Settings,
+    check_config,
+    check_profiles,
+    fold_profiles,
+    load_settings,
+)
+from stellar.config.models import LEGACY_PRESET_ID
 from stellar.core.errors import ConfigError
 from stellar.webui.server import PageSource, _State
 from stellar.webui.yamlpatch import ConfigDocument, render_section
@@ -51,7 +60,6 @@ style:
 
 _PROFILES = """\
 profiles:
-  default: "p1"
   items:
     - id: "p1"
       name: "便宜模型"
@@ -68,11 +76,22 @@ profiles:
         provider: openai
         api_key: "sk-own-9999"
         model: "gpt-4o-mini"
+  role_presets:
+    - id: "rp-cheap"
+      name: "便宜组合"
+      roles:
+        chat: "p1"
+        join_prefilter: "p2"
+    - id: "rp-chat"
+      name: "群友组合"
+      roles:
+        chat: "p2"
+  active: "rp-cheap"
   bindings:
     - group: "10001"
-      profile: "p1"
+      preset: "rp-cheap"
     - group: "10002"
-      profile: "p2"
+      preset: "rp-chat"
 """
 
 
@@ -102,11 +121,11 @@ def test_profiles_are_optional(work_dir: Path) -> None:
     assert settings.llm_for_group("10001")[0] == ""
 
 
-def test_profile_resolution_and_key_inheritance(work_dir: Path) -> None:
-    """默认组可指定；组内 api_key 留空时复用顶层 key，填了就用自己的。"""
+def test_preset_resolution_and_key_inheritance(work_dir: Path) -> None:
+    """生效组合决定默认对话模型；预设内 api_key 留空时复用顶层 key。"""
     settings = _settings(work_dir)
 
-    assert settings.profiles.default == "p1"
+    assert settings.profiles.active == "rp-cheap"
     assert settings.default_llm().model == "deepseek-chat"
     assert settings.default_llm().api_key == "sk-base-12345678"
 
@@ -115,19 +134,22 @@ def test_profile_resolution_and_key_inheritance(work_dir: Path) -> None:
 
 
 def test_group_routing_only_for_groups(work_dir: Path) -> None:
-    """群绑定返回对应配置；未绑定的群、私聊都走默认。"""
+    """群绑定落到组合里的 chat；未绑定的群、私聊都走生效组合。"""
     settings = _settings(work_dir)
 
     assert settings.llm_for_group("10001")[0] == "p1"
     assert settings.llm_for_group("10002")[0] == "p2"
-    assert settings.llm_for_group("99999")[0] == ""
-    assert settings.llm_for_group("99999")[1] == settings.default_llm()
+    # 未绑定的群直接落到生效组合的 chat，不需要再借「空 id = 默认」这一跳
+    assert settings.llm_for_group("99999")[0] == "p1"
+    assert settings.llm_for_group("99999")[1] == settings.llm_for_role("chat")
+    # 顶层 llm 不跟着生效组合变：它是失败回落的最后一档
+    assert settings.default_llm() == settings.behavior.llm
 
 
 def test_profile_name_falls_back_to_id(work_dir: Path) -> None:
     settings = _settings(work_dir)
     assert settings.profile_name("p1") == "便宜模型"
-    assert settings.profile_name("") == "顶层模型"
+    assert settings.profile_name("") == "默认模型"
     assert settings.profile_name("ghost") == "ghost"
 
 
@@ -140,19 +162,26 @@ def _config_with(work_dir: Path, profiles: str) -> dict:
     return yaml.safe_load(_BASE + "\n" + profiles)
 
 
-def test_unknown_default_is_reported(work_dir: Path) -> None:
-    body = _PROFILES.replace('default: "p1"', 'default: "ghost"')
+def test_unknown_active_preset_is_reported(work_dir: Path) -> None:
+    body = _PROFILES.replace('active: "rp-cheap"', 'active: "ghost"')
     missing, invalid, settings = check_config(_config_with(work_dir, body), quiet=True)
 
     assert settings is None
-    assert any(item.startswith("profiles.default") for item in invalid), invalid
+    assert any(item.startswith("profiles.active") for item in invalid), invalid
 
 
-def test_binding_to_unknown_profile_is_reported(work_dir: Path) -> None:
-    body = _PROFILES.replace('profile: "p2"', 'profile: "ghost"')
+def test_binding_to_unknown_preset_is_reported(work_dir: Path) -> None:
+    body = _PROFILES.replace('preset: "rp-chat"', 'preset: "ghost"')
     _missing, invalid, _settings_obj = check_config(_config_with(work_dir, body), quiet=True)
 
-    assert any(item.startswith("profiles.bindings[1].profiles[0]") for item in invalid), invalid
+    assert any(item.startswith("profiles.bindings[1].preset") for item in invalid), invalid
+
+
+def test_role_pointing_at_unknown_model_is_reported(work_dir: Path) -> None:
+    body = _PROFILES.replace('        chat: "p2"', '        chat: "p9"')
+    _missing, invalid, _settings_obj = check_config(_config_with(work_dir, body), quiet=True)
+
+    assert any("profiles.role_presets[1].roles.chat" in item for item in invalid), invalid
 
 
 def test_duplicate_profile_id_is_reported(work_dir: Path) -> None:
@@ -160,6 +189,13 @@ def test_duplicate_profile_id_is_reported(work_dir: Path) -> None:
     _missing, invalid, _settings_obj = check_config(_config_with(work_dir, body), quiet=True)
 
     assert any("profiles.items[1].id" in item and "重复" in item for item in invalid), invalid
+
+
+def test_duplicate_preset_id_is_reported(work_dir: Path) -> None:
+    body = _PROFILES.replace('id: "rp-chat"', 'id: "rp-cheap"')
+    _missing, invalid, _settings_obj = check_config(_config_with(work_dir, body), quiet=True)
+
+    assert any("profiles.role_presets[1].id" in item and "重复" in item for item in invalid), invalid
 
 
 def test_duplicate_group_binding_is_reported(work_dir: Path) -> None:
@@ -170,7 +206,7 @@ def test_duplicate_group_binding_is_reported(work_dir: Path) -> None:
 
 
 def test_profile_key_is_required_when_base_has_none(work_dir: Path) -> None:
-    """顶层没有 key、组里也没填：启动期必须拦下，而不是运行时 401。"""
+    """顶层没有 key、预设里也没填：启动期必须拦下，而不是运行时 401。"""
     body = _BASE.replace('  api_key: "sk-base-12345678"\n', "") + "\n" + _PROFILES
     path = _write(work_dir, body)
 
@@ -181,7 +217,7 @@ def test_profile_key_is_required_when_base_has_none(work_dir: Path) -> None:
 
 
 def test_profile_effort_is_checked_per_provider(work_dir: Path) -> None:
-    """Gemini 不接受 max：模型配置按自己的 provider 校验，不跟顶层走。"""
+    """Gemini 不接受 max：模型预设按自己的 provider 校验，不跟顶层走。"""
     body = _PROFILES.replace(
         '        provider: openai\n        api_key: "sk-own-9999"',
         '        provider: gemini\n        api_key: "sk-own-9999"\n        reasoning_effort: "max"',
@@ -272,45 +308,143 @@ def test_unbound_group_chain_is_only_default() -> None:
     assert [route.profile for route in pool.chain_for_group("g1")] == [""]
 
 
+def test_unbound_group_uses_active_preset_but_keeps_default_tail() -> None:
+    """未绑定群先试生效组合；顶层 llm 永远排在链尾，是失败回落的最后一档。"""
+    default, premium = object(), object()
+    pool = AgentPool(default=default, agents={"premium": premium}, active="premium")
+
+    chain = pool.chain_for_group("g-unknown")
+    assert [route.profile for route in chain] == ["premium", ""]
+    assert chain[0].agent is premium
+    assert chain[-1].agent is default
+
+    # 有绑定的群不吃 active：链就是绑定 + 默认
+    pool.bindings = {"g1": ("cheap",)}
+    pool.agents["cheap"] = cheap = object()
+    assert [route.profile for route in pool.chain_for_group("g1")] == ["cheap", ""]
+    assert pool.chain_for_group("g1")[0].agent is cheap
+
+
 # ---------------------------------------------------------------------------
-# 兜底链的配置校验
+# 角色组合：群绑组合、组合管角色
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_single_profile_is_read_as_one_slot() -> None:
-    """老配置的 ``profile: p1`` 读进来就是单档链，不用手工迁移。"""
-    section = ProfilesSection.model_validate({"bindings": [{"group": "1", "profile": "p1"}]})
-    assert section.profiles_for_group("1") == ["p1"]
-    assert section.profile_for_group("1") == "p1"
+def _section(**patch: object) -> ProfilesSection:
+    payload: dict = {
+        "items": [
+            {"id": "p1", "llm": {"model": "cheap"}},
+            {"id": "p2", "llm": {"model": "good"}},
+            {"id": "p3", "llm": {"model": "mark"}},
+        ],
+        "role_presets": [
+            {"id": "a", "roles": {"chat": "p2"}},
+            {"id": "b", "roles": {"chat": "p1"}},
+            {"id": "c", "roles": {"join_prefilter": "p3"}},
+        ],
+        "active": "b",
+        "bindings": [{"group": "1", "preset": "a"}],
+    }
+    payload.update(patch)
+    return ProfilesSection.model_validate(payload)
 
 
-def test_chain_is_kept_in_order() -> None:
-    section = ProfilesSection.model_validate(
-        {"bindings": [{"group": "1", "profiles": ["p2", "p1", "p2"]}]}
+def test_group_chat_uses_its_preset_then_default_model() -> None:
+    """群绑的组合只给链首；链尾由 AgentPool 补默认模型，配置里不重复。"""
+    section = _section(
+        role_presets=[{"id": "a", "roles": {"chat": "p2"}}, {"id": "b", "roles": {"chat": "p1"}}],
+        bindings=[{"group": "1", "preset": "a"}],
     )
-    assert section.profiles_for_group("1") == ["p2", "p1", "p2"]
+
+    assert section.chat_chain_for_group("1") == ["p2"]
+    assert section.chat_profile("1") == "p2"
+    assert section.preset_of_group("1").id == "a"
 
 
-def test_empty_binding_chain_is_reported() -> None:
-    section = ProfilesSection(items=[LLMProfile(id="p1", llm=LLMConfig(api_key="k", model="m"))])
-    invalid = check_profiles(
-        ProfilesSection.model_validate(
-            {"items": [item.model_dump() for item in section.items], "bindings": [{"group": "1", "profiles": []}]}
-        ),
-        LLMConfig(api_key="k", model="m"),
+def test_group_without_chat_inherits_default_combo() -> None:
+    """群绑的组合没写 chat：沿用默认组合的 chat。"""
+    section = _section(
+        role_presets=[{"id": "a", "roles": {"join_prefilter": "p3"}}],
+        active="a",
+        bindings=[{"group": "1", "preset": "a"}],
     )
-    assert any("profiles.bindings[0].profiles" in item for item in invalid), invalid
+
+    assert section.chat_chain_for_group("1") == []
 
 
-def test_duplicate_slot_in_chain_is_reported() -> None:
+def test_group_roles_fall_back_to_default_preset() -> None:
+    """群绑的组合只覆盖它写了的角色，其余沿用默认组合。"""
+    section = _section()
+
+    assert section.roles_for_group("1").get("chat") == "p2"
+    assert section.roles_for_group("1").get("join_prefilter") == ""
+    assert section.roles_for_group("unknown").get("chat") == "p1"
+
+
+def test_binding_without_preset_is_reported() -> None:
+    section = _section(bindings=[{"group": "1", "preset": ""}])
+    invalid = check_profiles(section, LLMConfig(api_key="k", model="m"))
+
+    assert any("profiles.bindings[0].preset" in item for item in invalid), invalid
+
+
+# ---------------------------------------------------------------------------
+# 旧写法折叠
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_block_is_folded_into_presets() -> None:
+    """旧的 default / roles / 群绑模型预设读进来就折成组合，行为完全不变。"""
     section = ProfilesSection.model_validate(
+        fold_profiles(
+            {
+                "default": "p1",
+                "items": [{"id": "p1", "llm": {"model": "m"}}, {"id": "p2", "llm": {"model": "n"}}],
+                "roles": {"join_prefilter": "p2"},
+                "bindings": [{"group": "1", "profiles": ["p2", "p1"]}],
+            }
+        )
+    )
+
+    assert section.active == LEGACY_PRESET_ID
+    assert section.base_roles().get("chat") == "p1"
+    assert section.base_roles().get("join_prefilter") == "p2"
+    # 旧的多档链只保留第一档：折成「只含 chat」的组合，对话模型是 p2
+    assert section.chat_chain_for_group("1") == ["p2"]
+    assert section.chat_profile("1") == "p2"
+
+
+def test_folding_is_stable_and_reuses_presets() -> None:
+    """同一个模型预设折出来的组合 id 固定，两个群绑它不会造两份。"""
+    folded = fold_profiles(
         {
             "items": [{"id": "p1", "llm": {"model": "m"}}],
-            "bindings": [{"group": "1", "profiles": ["p1", "p1"]}],
+            "bindings": [{"group": "1", "profile": "p1"}, {"group": "2", "profiles": ["p1"]}],
         }
     )
-    invalid = check_profiles(section, LLMConfig(api_key="k", model="m"))
-    assert any("profiles.bindings[0].profiles[1]" in item and "重复" in item for item in invalid), invalid
+
+    assert folded["bindings"] == [
+        {"group": "1", "preset": "chat-p1"},
+        {"group": "2", "preset": "chat-p1"},
+    ]
+    assert [item["id"] for item in folded["role_presets"]] == ["chat-p1"]
+
+
+def test_existing_presets_win_over_legacy_fields() -> None:
+    """新结构已经在用的时候，残留的旧字段不该再影响解析。"""
+    folded = fold_profiles(
+        {
+            "items": [{"id": "p1", "llm": {"model": "m"}}],
+            "role_presets": [{"id": "a", "roles": {"chat": "p1"}}],
+            "active": "a",
+            "default": "p1",
+            "roles": {"join_prefilter": "p1"},
+            "bindings": [{"group": "1", "preset": "a", "profiles": ["p1"]}],
+        }
+    )
+
+    assert [item["id"] for item in folded["role_presets"]] == ["a"]
+    assert folded["bindings"] == [{"group": "1", "preset": "a"}]
 
 
 # ---------------------------------------------------------------------------
@@ -327,19 +461,57 @@ def test_profiles_view_masks_keys(work_dir: Path) -> None:
     view = _state(path).profiles_view()
 
     assert view["ok"] is True
-    assert view["default"] == "p1"
-    assert [item["id"] for item in view["profiles"]] == ["p1", "p2"]
-    assert view["profiles"][0]["api_key"] == {"set": False, "hint": ""}
-    assert view["profiles"][1]["api_key"]["hint"] == "尾号 9999"
+    assert view["active"] == "rp-cheap"
+    assert [item["id"] for item in view["models"]] == ["p1", "p2"]
+    assert view["models"][0]["api_key"] == {"set": False, "hint": ""}
+    assert view["models"][1]["api_key"]["hint"] == "尾号 9999"
     assert view["base"]["api_key"]["hint"] == "尾号 5678"
-    # 默认模型卡要能直接编辑：除展示字段外还要带完整模型参数
     assert view["base"]["model"] == "deepseek-chat"
-    assert view["base"]["temperature"] == 0.3
-    assert view["base"]["timeout_s"] == 60.0
+    # 默认组合解析出来的角色派发：空串 = 默认模型
+    assert view["effective"] == {"chat": "p1", "join_prefilter": "p2"}
 
     dumped = json.dumps(view, ensure_ascii=False)
     assert "sk-base-12345678" not in dumped
     assert "sk-own-9999" not in dumped
+
+
+def test_profiles_view_lists_presets_and_usage(work_dir: Path) -> None:
+    view = _state(_write(work_dir, _BASE + "\n" + _PROFILES)).profiles_view()
+
+    assert [item["id"] for item in view["role_presets"]] == ["rp-cheap", "rp-chat"]
+    assert view["role_presets"][0]["roles"]["chat"] == "p1"
+    assert view["role_presets"][1]["groups"] == ["10002"]
+    assert view["bindings"] == [
+        {"group": "10001", "preset": "rp-cheap"},
+        {"group": "10002", "preset": "rp-chat"},
+    ]
+    # 模型卡要能回答「谁在用它」，删之前先看这里
+    used = {(item["preset"], item["role"]) for item in view["models"][0]["used_by"]}
+    assert used == {("rp-cheap", "chat")}
+
+
+def test_profiles_view_folds_legacy_shapes(work_dir: Path) -> None:
+    """旧文件在页面上也呈现新结构：不先迁移也能直接编辑。"""
+    legacy = """\
+profiles:
+  default: "p1"
+  items:
+    - id: "p1"
+      llm:
+        provider: deepseek
+        model: "deepseek-chat"
+  roles:
+    join_prefilter: "p1"
+  bindings:
+    - group: "10001"
+      profile: "p1"
+"""
+    view = _state(_write(work_dir, _BASE + "\n" + legacy)).profiles_view()
+
+    assert view["active"] == LEGACY_PRESET_ID
+    assert view["bindings"] == [{"group": "10001", "preset": "chat-p1"}]
+    assert [item["id"] for item in view["role_presets"]] == [LEGACY_PRESET_ID, "chat-p1"]
+    assert view["issues"] == []
 
 
 def test_profiles_view_lists_style_groups(work_dir: Path) -> None:
@@ -373,12 +545,12 @@ def test_profiles_view_without_style_source_has_no_group_options(work_dir: Path)
 
 
 def test_profiles_view_reports_issues(work_dir: Path) -> None:
-    body = _PROFILES.replace('default: "p1"', 'default: "ghost"')
+    body = _PROFILES.replace('active: "rp-cheap"', 'active: "ghost"')
     path = _write(work_dir, _BASE + "\n" + body)
     view = _state(path).profiles_view()
 
-    assert view["issues"], "坏掉的默认值必须显示在页面上"
-    assert any(issue["path"] == "profiles.default" for issue in view["issues"])
+    assert view["issues"], "坏掉的生效组合必须显示在页面上"
+    assert any(issue["path"] == "profiles.active" for issue in view["issues"])
 
 
 def test_save_profiles_writes_section_and_keeps_comments(work_dir: Path) -> None:
@@ -387,15 +559,16 @@ def test_save_profiles_writes_section_and_keeps_comments(work_dir: Path) -> None
 
     status, body = state.save_profiles(
         {
-            "default": "p1",
-            "profiles": [
+            "models": [
                 {
                     "id": "p1",
                     "name": "便宜",
                     "llm": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.9},
                 }
             ],
-            "bindings": [{"group": "10001", "profile": "p1"}],
+            "role_presets": [{"id": "rp1", "name": "主力", "roles": {"chat": "p1"}}],
+            "active": "rp1",
+            "bindings": [{"group": "10001", "preset": "rp1"}],
         }
     )
 
@@ -406,17 +579,19 @@ def test_save_profiles_writes_section_and_keeps_comments(work_dir: Path) -> None
     assert "# style 段（用来检查「段外注释有没有被吃掉」）" in text
 
     saved = yaml.safe_load(text)
-    assert saved["profiles"]["default"] == "p1"
     assert saved["profiles"]["items"][0]["llm"]["temperature"] == 0.9
-    assert saved["profiles"]["bindings"] == [{"group": "10001", "profiles": ["p1"]}]
+    assert saved["profiles"]["role_presets"][0]["roles"]["chat"] == "p1"
+    assert saved["profiles"]["active"] == "rp1"
+    assert saved["profiles"]["bindings"] == [{"group": "10001", "preset": "rp1"}]
 
 
 def test_save_profiles_twice_does_not_duplicate_section(work_dir: Path) -> None:
     path = _write(work_dir, _BASE)
     state = _state(path)
     payload = {
-        "default": "",
-        "profiles": [{"id": "p1", "name": "A", "llm": {"model": "deepseek-chat"}}],
+        "models": [{"id": "p1", "name": "A", "llm": {"model": "deepseek-chat"}}],
+        "role_presets": [{"id": "rp1", "name": "组合", "roles": {"chat": "p1"}}],
+        "active": "rp1",
         "bindings": [],
     }
 
@@ -427,17 +602,48 @@ def test_save_profiles_twice_does_not_duplicate_section(work_dir: Path) -> None:
 
 
 def test_partial_payload_preserves_missing_parts(work_dir: Path) -> None:
-    """只提交 default 时，已有模型配置与绑定不能被清空。"""
+    """只提交 active 时，已有模型预设、组合与绑定都不能被清空。"""
     path = _write(work_dir, _BASE + "\n" + _PROFILES)
     state = _state(path)
 
-    status, body = state.save_profiles({"default": "p2"})
+    status, body = state.save_profiles({"active": "rp-chat"})
 
     assert status == 200 and body["ok"] is True
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert saved["profiles"]["default"] == "p2"
+    assert saved["profiles"]["active"] == "rp-chat"
     assert [item["id"] for item in saved["profiles"]["items"]] == ["p1", "p2"]
+    assert [item["id"] for item in saved["profiles"]["role_presets"]] == ["rp-cheap", "rp-chat"]
     assert len(saved["profiles"]["bindings"]) == 2
+
+
+def test_save_profiles_migrates_legacy_shape(work_dir: Path) -> None:
+    """旧文件上做一次保存，写出来就是新结构，且行为不变。"""
+    legacy = """\
+profiles:
+  default: "p1"
+  items:
+    - id: "p1"
+      llm:
+        provider: deepseek
+        model: "deepseek-chat"
+  roles:
+    join_prefilter: "p1"
+  bindings:
+    - group: "10001"
+      profile: "p1"
+"""
+    path = _write(work_dir, _BASE + "\n" + legacy)
+    state = _state(path)
+
+    status, body = state.save_profiles({"active": LEGACY_PRESET_ID})
+
+    assert status == 200 and body["ok"] is True and body["changed"] is True
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))["profiles"]
+    assert "default" not in saved and "roles" not in saved
+    assert saved["active"] == LEGACY_PRESET_ID
+    assert saved["bindings"] == [{"group": "10001", "preset": "chat-p1"}]
+    for preset in saved["role_presets"]:
+        assert "profiles" not in preset
 
 
 def test_save_profiles_keeps_key_when_omitted(work_dir: Path) -> None:
@@ -446,24 +652,19 @@ def test_save_profiles_keeps_key_when_omitted(work_dir: Path) -> None:
     state = _state(path)
     state.save_profiles(
         {
-            "default": "",
-            "profiles": [
+            "models": [
                 {"id": "p1", "name": "A", "llm": {"provider": "deepseek", "api_key": "sk-own-1234", "model": "m"}}
             ],
             "bindings": [],
         }
     )
     # 第二次提交故意不带 api_key
-    state.save_profiles(
-        {"default": "", "profiles": [{"id": "p1", "name": "A", "llm": {"model": "m2"}}], "bindings": []}
-    )
+    state.save_profiles({"models": [{"id": "p1", "name": "A", "llm": {"model": "m2"}}], "bindings": []})
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert saved["profiles"]["items"][0]["llm"]["api_key"] == "sk-own-1234"
 
     # 显式空串 = 清空，改用顶层 key
-    state.save_profiles(
-        {"default": "", "profiles": [{"id": "p1", "name": "A", "llm": {"api_key": ""}}], "bindings": []}
-    )
+    state.save_profiles({"models": [{"id": "p1", "name": "A", "llm": {"api_key": ""}}], "bindings": []})
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert saved["profiles"]["items"][0]["llm"]["api_key"] == ""
 
@@ -474,8 +675,7 @@ def test_save_profiles_keeps_handwritten_advanced_fields(work_dir: Path) -> None
     state = _state(path)
     state.save_profiles(
         {
-            "default": "p1",
-            "profiles": [{"id": "p1", "name": "改名", "llm": {"model": "deepseek-chat"}}],
+            "models": [{"id": "p1", "name": "改名", "llm": {"model": "deepseek-chat"}}],
             "bindings": [],
         }
     )
@@ -488,8 +688,7 @@ def test_save_profiles_rejects_unknown_llm_field(work_dir: Path) -> None:
     state = _state(path)
     status, body = state.save_profiles(
         {
-            "default": "",
-            "profiles": [{"id": "p1", "name": "A", "llm": {"modle": "typo"}}],
+            "models": [{"id": "p1", "name": "A", "llm": {"modle": "typo"}}],
             "bindings": [],
         }
     )
@@ -499,17 +698,48 @@ def test_save_profiles_rejects_unknown_llm_field(work_dir: Path) -> None:
     assert "profiles:" not in path.read_text(encoding="utf-8")
 
 
-def test_save_profiles_rejects_invalid_default_without_writing(work_dir: Path) -> None:
+def test_save_profiles_rejects_unknown_role(work_dir: Path) -> None:
+    """角色名拼错时要当场拦下：写进文件再启动不认，比不保存难查得多。"""
+    path = _write(work_dir, _BASE)
+    state = _state(path)
+    status, body = state.save_profiles(
+        {
+            "models": [{"id": "p1", "name": "A", "llm": {"model": "m"}}],
+            "role_presets": [{"id": "rp1", "roles": {"stiker_learn": "p1"}}],
+        }
+    )
+
+    assert status == 400 and body["ok"] is False
+    assert "stiker_learn" in body["message"]
+
+
+def test_save_profiles_rejects_invalid_active_without_writing(work_dir: Path) -> None:
     path = _write(work_dir, _BASE)
     before = path.read_text(encoding="utf-8")
     state = _state(path)
 
     status, body = state.save_profiles(
-        {"default": "ghost", "profiles": [{"id": "p1", "name": "A", "llm": {"model": "m"}}], "bindings": []}
+        {"active": "ghost", "models": [{"id": "p1", "name": "A", "llm": {"model": "m"}}], "bindings": []}
     )
 
     assert status == 422 and body["ok"] is False
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_save_profiles_rejects_role_with_missing_model(work_dir: Path) -> None:
+    path = _write(work_dir, _BASE)
+    state = _state(path)
+
+    status, body = state.save_profiles(
+        {
+            "models": [{"id": "p1", "name": "A", "llm": {"model": "m"}}],
+            "role_presets": [{"id": "rp1", "roles": {"chat": "ghost"}}],
+            "active": "rp1",
+        }
+    )
+
+    assert status == 422
+    assert any("profiles.role_presets[0].roles.chat" in issue["path"] for issue in body["issues"])
 
 
 def test_save_profiles_rejects_duplicate_group(work_dir: Path) -> None:
@@ -517,11 +747,11 @@ def test_save_profiles_rejects_duplicate_group(work_dir: Path) -> None:
     state = _state(path)
     status, body = state.save_profiles(
         {
-            "default": "",
-            "profiles": [{"id": "p1", "name": "A", "llm": {"model": "m"}}],
+            "models": [{"id": "p1", "name": "A", "llm": {"model": "m"}}],
+            "role_presets": [{"id": "rp1", "roles": {"chat": "p1"}}],
             "bindings": [
-                {"group": "10001", "profile": "p1"},
-                {"group": "10001", "profile": "p1"},
+                {"group": "10001", "preset": "rp1"},
+                {"group": "10001", "preset": "rp1"},
             ],
         }
     )
@@ -537,17 +767,17 @@ def test_save_profiles_rejects_duplicate_group(work_dir: Path) -> None:
 
 def test_replace_section_keeps_surrounding_comments() -> None:
     text = "# head\nllm:\n  model: m\n\n# next section\nstyle:\n  enabled: false\n"
-    block = render_section("profiles", {"default": "", "items": [], "bindings": []})
+    block = render_section("profiles", {"items": [], "role_presets": [], "active": "", "bindings": []})
     document = ConfigDocument(text)
     document.replace_section("profiles", block, header="# generated")
 
     assert "# head" in document.text
     assert "# next section" in document.text
     data = yaml.safe_load(document.text)
-    assert data["profiles"] == {"default": "", "items": [], "bindings": []}
+    assert data["profiles"] == {"items": [], "role_presets": [], "active": "", "bindings": []}
 
     # 再写一次：段落标题不能重复
-    document.replace_section("profiles", block.replace("default: ''", "default: p1"), header="# generated")
+    document.replace_section("profiles", block.replace("active: ''", "active: p1"), header="# generated")
     assert document.text.count("# generated") == 1
     assert document.text.count("\nprofiles:") == 1
 
@@ -720,7 +950,7 @@ def test_test_profile_uses_stored_key_and_model(work_dir: Path, monkeypatch: pyt
 
 
 def test_test_profile_prefers_draft_and_inherits_key(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """草稿值优先；这套配置没自己的 key 时回落顶层 key。"""
+    """草稿值优先；这套预设没自己的 key 时回落顶层 key。"""
     captured: dict = {}
     _stub_probe(monkeypatch, captured)
     state = _state(_write(work_dir, _BASE + "\n" + _PROFILES))

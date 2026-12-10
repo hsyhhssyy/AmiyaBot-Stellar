@@ -18,9 +18,10 @@ import pytest
 from pydantic import ValidationError
 
 from stellar.agent.agent import AgentResult
-from stellar.agent.prompt import build_group_context, build_system_prompt
+from stellar.agent.prompt import build_group_context, build_join_prompt, build_system_prompt
 from stellar.config import AmbientConfig, BehaviorConfig, BotConfig, MemoryConfig, ReplyConfig
 from stellar.conversation.ambient import (
+    _QUESTION_BONUS,
     AmbientBuffer,
     AmbientEntry,
     AmbientWatcher,
@@ -74,6 +75,7 @@ def entry(
     at_target: Sequence[str] = (),
     origin: str = "ambient",
     image_urls: Sequence[str] = (),
+    blocked: bool = False,
 ) -> AmbientEntry:
     """构造一条旁听条目（默认时间对齐 ``FakeClock`` 的 1000.0）。"""
     ctx = make_ctx(
@@ -85,7 +87,7 @@ def entry(
         has_image=bool(image_urls) or "〔图片〕" in text,
         image_urls=list(image_urls),
     )
-    return AmbientEntry(ts=ts, ctx=ctx)
+    return AmbientEntry(ts=ts, ctx=ctx, blocked=blocked)
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +219,27 @@ def test_format_transcript_marks_own_lines() -> None:
     transcript = format_transcript([AmbientEntry(ts=1.0, ctx=ctx, is_self=True)])
 
     assert transcript == "阿米娅（你）：几千轮，我这边聊到几十轮就记不清前面了"
+
+
+def test_format_transcript_marks_age_only_when_asked() -> None:
+    """给了 ``now`` 才标「（N分钟前）」，且只标超过一分钟的行。
+
+    不标的默认路径要给群聊背景块与判官用：那里加前缀只是白花窗口预算。
+    """
+    entries = [entry("老早那句", ts=1000.0), entry("刚说的这句", ts=1590.0)]
+
+    plain = format_transcript(entries)
+    assert "分钟前" not in plain and "小时前" not in plain
+
+    aged = format_transcript(entries, now=1600.0)
+    assert "（10分钟前）" in aged
+    assert "刚说的这句" in aged.splitlines()[-1]
+    assert "分钟前" not in aged.splitlines()[-1]
+
+
+def test_format_transcript_age_rolls_over_to_hours() -> None:
+    transcript = format_transcript([entry("很早的话", ts=1000.0)], now=1000.0 + 7200)
+    assert "（2小时前）" in transcript
 
 
 async def test_join_skips_repeating_itself() -> None:
@@ -874,6 +897,46 @@ async def test_handle_ambient_treats_punctuation_only_as_silent() -> None:
 # ---------------------------------------------------------------------------
 
 
+async def test_join_prompt_anchor_comes_from_the_evaluated_segment() -> None:
+    """判定层评的是哪一段，提示词里的锚点就得是哪一段（两处共用 ``focus_index``）。
+
+    提示词是模型唯一能看到的输入；锚点没传下去，判定再准也只能靠模型自己在
+    三十行流水账里猜「这次该接哪句」。
+    """
+    agent = _StubAgent("接一句")
+    pipeline = build_pipeline(agent)
+    transcript = [
+        entry("银灰精二难刷", ts=1000.0),
+        entry("是新人酱", ts=1001.0),
+        entry("订阅的28是开完就在余额里还是", ts=1002.0),
+    ]
+    decision = ParticipationDecision(
+        action="join", confidence=0.8, reason="chime_in", detail={"focus_index": [2, 2]}
+    )
+
+    await pipeline.handle_ambient(make_ctx(text="订阅的28是开完就在余额里还是"), decision, transcript)
+
+    prompt = agent.calls[0]["user_text"]
+    assert "# 这次开口是为了这里" in prompt
+    assert "「乙：订阅的28是开完就在余额里还是」" in prompt
+
+
+async def test_join_prompt_anchor_falls_back_to_tail() -> None:
+    """没有 ``focus_index``（手工构造的判定、旧调用方）时退回尾条，不能留空锚点。"""
+    agent = _StubAgent("接一句")
+    pipeline = build_pipeline(agent)
+    transcript = [entry("银灰精二难刷", ts=1000.0), entry("那还挺快的", ts=1001.0, user="u3", nickname="丙")]
+
+    await pipeline.handle_ambient(
+        make_ctx(text="那还挺快的"),
+        ParticipationDecision(action="join", confidence=0.8, reason="chime_in"),
+        transcript,
+    )
+
+    assert "「丙：那还挺快的」" in agent.calls[0]["user_text"]
+
+
+
 def test_join_prompt_forbids_explaining_silence() -> None:
     """join 提示词只写「形式」，不写任何示范句。
 
@@ -992,6 +1055,41 @@ def test_join_prompt_requires_an_anchor() -> None:
     assert "抽象成类比或金句" in join_mode
     # 自问自答（机器人接自己上一句往下补）也要在黑名单里
     assert "自问自答" in join_mode
+
+
+def test_join_prompt_points_at_the_focus_line() -> None:
+    """提示词必须把判定层评的那一句单独指出来。
+
+    线上失败形态：锚点明明是最新的那一句，模型却接了三四条之前的旧话题——
+    三十行「昵称：内容」长得一样，它按「哪件事最显眼」挑。所以锚点要排在
+    整段记录之后、收尾那句之前，且写明「之前的都是旧话题」。
+    """
+    transcript = "甲：银灰精二难刷\n乙：是新人酱\n乙：订阅的28是开完就在余额里还是"
+    prompt = build_join_prompt(transcript, focus="乙：订阅的28是开完就在余额里还是")
+
+    assert "# 这次开口是为了这里" in prompt
+    assert prompt.index("订阅的28是开完就在余额里还是", prompt.index("# 这次开口")) > prompt.index(
+        transcript
+    ), "锚点必须排在整段记录之后"
+    assert prompt.index("不要回去接") > prompt.index(transcript)
+    assert prompt.index("接不上就回") > prompt.index("# 这次开口")
+
+
+def test_join_prompt_without_focus_stays_plain() -> None:
+    """没有锚点（比如旧调用方）时退回纯流水账，不能留下空标题或悬空的格式位。"""
+    prompt = build_join_prompt("甲：随便说说")
+
+    assert "# 这次开口是为了这里" not in prompt
+    assert "{" not in prompt
+
+
+def test_join_prompt_explains_trailing_fillers() -> None:
+    """锚点后面还跟着表情/图时要说明白，否则模型会回去找「没被点到的」话题。"""
+    prompt = build_join_prompt("甲：说完了\n乙：〔图片〕", focus="甲：说完了", trailing=True)
+    assert "后面那几条只是表情或图" in prompt
+
+    quiet = build_join_prompt("甲：说完了", focus="甲：说完了")
+    assert "后面那几条只是表情或图" not in quiet
 
 
 def test_join_prompt_adds_constraints() -> None:
@@ -1748,8 +1846,14 @@ class _StubJudge:
         self.error = error
         self.calls = 0
 
-    async def confirm(self, group_id: str, messages: Any, decision: Any) -> bool | None:
+    async def confirm(
+        self, group_id: str, messages: Any, decision: Any, *, trace: Any = None
+    ) -> bool | None:
         self.calls += 1
+        if trace is not None:
+            # 真实判官会写这两条：桩也要写，否则「判定包带判官事件」这条覆盖不到
+            trace("judge", "request", summary="桩判官请求", data={"prompt": "桩提示词"})
+            trace("judge", "response", summary="桩判官返回", data={"verdict": self.verdict})
         if self.error is not None:
             raise self.error
         if self.delay:
@@ -1757,7 +1861,9 @@ class _StubJudge:
         return self.verdict
 
 
-def build_judge_watcher(judge: Any, **overrides: Any) -> tuple[AmbientWatcher, list[Any]]:
+def build_judge_watcher(
+    judge: Any, *, on_decision: Any = None, **overrides: Any
+) -> tuple[AmbientWatcher, list[Any]]:
     cfg = AmbientConfig(
         **{
             "quiet_gap_s": 0.0,
@@ -1779,7 +1885,12 @@ def build_judge_watcher(judge: Any, **overrides: Any) -> tuple[AmbientWatcher, l
         joined.append(decision)
         return "接一句"
 
-    return AmbientWatcher(buffer, gate, cfg, on_join=on_join, judge=judge), joined
+    return (
+        AmbientWatcher(
+            buffer, gate, cfg, on_join=on_join, judge=judge, on_decision=on_decision
+        ),
+        joined,
+    )
 
 
 async def test_judge_reject_keeps_silent() -> None:
@@ -1790,6 +1901,62 @@ async def test_judge_reject_keeps_silent() -> None:
 
     assert judge.calls == 1
     assert joined == [], "判官明确说不接时不能发言"
+    await watcher.aclose()
+
+
+async def test_judge_reject_publishes_decision_package() -> None:
+    """被判官否决也要把判定包交出去：这条链路不记录，等于「为什么没接」查不到。"""
+    seen: list[Any] = []
+    watcher, joined = build_judge_watcher(
+        _StubJudge(False), on_decision=lambda ctx, decision, messages: seen.append(decision)
+    )
+    watcher.observe("g1", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+    await watcher.drain()
+
+    assert joined == []
+    assert len(seen) == 1
+    decision = seen[0]
+    assert decision.action == "join", "本地分已过线，是被判官改判的"
+    assert decision.detail["judge"]["verdict"] is False
+    assert [item["name"] for item in decision.detail["judge_events"]] == ["request", "response"]
+    assert decision.detail["evaluate_ms"] >= 0
+    await watcher.aclose()
+
+
+async def test_watcher_publishes_silent_decision_with_detail() -> None:
+    """闸门拦下的回合也要交出判定包，并且带上打分明细与阈值。"""
+    seen: list[Any] = []
+    watcher, joined = build_judge_watcher(
+        None,
+        on_decision=lambda ctx, decision, messages: seen.append(decision),
+        join_confidence=3.0,
+    )
+    watcher.observe("g1", make_ctx(text="今天天气不错", origin="ambient"))
+    await watcher.drain()
+
+    assert joined == []
+    assert len(seen) == 1
+    decision = seen[0]
+    assert decision.action == "silent"
+    assert "low_confidence" in decision.reason
+    assert decision.detail["threshold"] == pytest.approx(3.0)
+    assert decision.detail["breakdown"]["total"] == pytest.approx(decision.score)
+    await watcher.aclose()
+
+
+async def test_observe_only_publishes_decision() -> None:
+    """observe_only 只判定不发言，但判定本身仍要可见。"""
+    seen: list[Any] = []
+    watcher, joined = build_judge_watcher(
+        _StubJudge(True),
+        on_decision=lambda ctx, decision, messages: seen.append(decision),
+        observe_only=True,
+    )
+    watcher.observe("g1", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+    await watcher.drain()
+
+    assert joined == []
+    assert seen and seen[0].detail["observe_only"] is True
     await watcher.aclose()
 
 
@@ -1917,6 +2084,59 @@ async def test_llm_judge_returns_none_on_error() -> None:
     decision = ParticipationDecision(action="join", focus_text="随便")
 
     assert await judge.confirm("g1", [entry("随便")], decision) is None
+
+
+async def test_llm_judge_records_prompt_and_verdict() -> None:
+    """判官是接话链上唯一一次额外模型调用：提示词与返回必须能回看。"""
+    events: list[dict[str, Any]] = []
+
+    def trace(stage: str, name: str, **kwargs: Any) -> None:
+        events.append({"stage": stage, "name": name, **kwargs})
+
+    judge = LLMJudge(_StubLLM("不接"), AmbientConfig(judge_timeout_s=2.0), names=["阿米娅"])
+    decision = ParticipationDecision(action="join", focus_text="他们在聊别的", score=0.5, confidence=0.5)
+
+    verdict = await judge.confirm("g1", [entry("他们在聊别的")], decision, trace=trace)
+
+    assert verdict is False
+    assert [item["name"] for item in events] == ["request", "response"]
+    assert "他们在聊别的" in events[0]["data"]["prompt"]
+    assert events[1]["data"]["verdict"] is False
+    assert events[1]["data"]["label"] == "不接"
+
+
+async def test_llm_judge_records_error_as_fallback() -> None:
+    """判官失败要留「按放行处理」的证据，否则它会像「什么都没发生」。"""
+    events: list[dict[str, Any]] = []
+
+    def trace(stage: str, name: str, **kwargs: Any) -> None:
+        events.append({"stage": stage, "name": name, **kwargs})
+
+    judge = LLMJudge(_StubLLM(error=RuntimeError("boom")), AmbientConfig(), names=["阿米娅"])
+    decision = ParticipationDecision(action="join", focus_text="随便")
+
+    assert await judge.confirm("g1", [entry("随便")], decision, trace=trace) is None
+
+    assert [item["name"] for item in events] == ["request", "error"]
+    assert events[1]["data"]["fallback"] == "pass"
+    assert events[1]["level"] == "warn"
+
+
+def test_decision_detail_carries_score_breakdown() -> None:
+    """调阈值时要能看出「哪一项把它推过线」，只给总分等于让人猜。"""
+    cfg = AmbientConfig(join_confidence=0.15, cooldown_s=0.0)
+    gate = ParticipationGate(cfg, clock=FakeClock(), rng=lambda: 0.0)
+
+    decision = gate.evaluate("g1", [entry("H12-4 掉什么材料啊")])
+
+    assert decision.action == "join"
+    detail = decision.detail
+    assert detail["breakdown"]["total"] == pytest.approx(decision.score)
+    assert detail["breakdown"]["question"] == pytest.approx(_QUESTION_BONUS)
+    assert detail["threshold"] == pytest.approx(0.15)
+    assert detail["threshold_kind"] == "join"
+    assert detail["effective"] == pytest.approx(decision.score * decision.willingness)
+    assert detail["window"] == 1
 
 
 def test_quiet_hours_rejects_bad_format() -> None:
@@ -2246,3 +2466,251 @@ async def test_watcher_skips_new_turn_while_join_in_flight() -> None:
     assert calls == 1, "上一轮还在生成时不该再开一轮"
     assert watcher.join_count == 1
     assert buffer.recent("g1")[-1].is_self is True, "结束后仍要把自己说的话写回缓冲"
+
+
+# ---------------------------------------------------------------------------
+# 分群覆盖：同一个闸门 / 观察者，按群解析不同参数
+# ---------------------------------------------------------------------------
+
+
+def test_gate_applies_per_group_cooldown_override() -> None:
+    """A 群把冷却覆盖成 0，B 群继续用全局 120s——覆盖只影响自己那个群。"""
+    cfg = AmbientConfig(join_confidence=0.7, quiet_gap_s=0.0, cold_window_s=100_000.0, cooldown_s=120.0)
+    overrides = {"g-a": {"cooldown_s": 0.0}}
+    clock = FakeClock()
+    gate = ParticipationGate(
+        cfg,
+        clock=clock,
+        rng=lambda: 0.0,
+        cfg_of=lambda group: cfg.model_copy(update=overrides.get(group, {})),
+    )
+
+    assert gate.evaluate("g-a", [entry("H12-4 掉什么材料啊", ts=clock())]).action == "join"
+    gate.note_spoken("g-a")
+    assert gate.evaluate("g-b", [entry("H12-4 掉什么材料啊", ts=clock())]).action == "join"
+    gate.note_spoken("g-b")
+
+    clock.advance(10)
+    assert gate.evaluate("g-a", [entry("H12-4 掉什么材料啊", ts=clock())]).action == "join"
+    blocked = gate.evaluate("g-b", [entry("H12-4 掉什么材料啊", ts=clock())])
+    assert blocked.reason == "cooldown"
+
+
+def test_gate_uses_per_group_names() -> None:
+    """有的群叫它兔兔：覆盖 names 后，这个群的「兔兔在吗」算被点名。"""
+    cfg = AmbientConfig(names=["阿米娅"], cold_window_s=100_000.0)
+    gate = ParticipationGate(
+        cfg,
+        clock=FakeClock(),
+        rng=lambda: 0.0,
+        cfg_of=lambda group: cfg.model_copy(update={"names": ["兔兔"]}) if group == "g-rabbit" else cfg,
+    )
+
+    assert gate.evaluate("g-rabbit", [entry("兔兔在吗", ts=1000.0)]).reason == "addressed"
+    assert gate.evaluate("g-amiya", [entry("兔兔在吗", ts=1000.0)]).reason != "addressed"
+
+
+def test_watcher_respects_per_group_enabled() -> None:
+    """关掉某个群的旁听：消息不进缓冲，也不排评估。"""
+    cfg = AmbientConfig(quiet_gap_s=0.0)
+    buffer = AmbientBuffer(cfg)
+    gate = ParticipationGate(cfg)
+    watcher = AmbientWatcher(
+        buffer,
+        gate,
+        cfg,
+        cfg_of=lambda group: cfg.model_copy(update={"enabled": group != "g-off"}),
+    )
+
+    watcher.observe("g-off", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+    watcher.observe("g-on", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+
+    assert buffer.recent("g-off") == []
+    assert len(buffer.recent("g-on")) == 1
+
+
+# ---------------------------------------------------------------------------
+# 屏蔽用户：进上下文但不接；整条丢弃的路径在网关
+# ---------------------------------------------------------------------------
+
+
+def test_gate_silences_blocked_focus() -> None:
+    gate, _clock = build_gate(join_confidence=0.1)
+    messages = [entry("H12-4 掉什么材料啊", blocked=True, ts=1000.0)]
+
+    decision = gate.evaluate("g1", messages)
+
+    assert decision.action == "silent"
+    assert decision.reason == "blocked_user"
+
+
+def test_gate_still_answers_later_speaker_after_blocked() -> None:
+    """屏蔽的人说完、别人接话：焦点换成别人，照常评估。"""
+    gate, _clock = build_gate(join_confidence=0.1)
+    messages = [
+        entry("H12-4 掉什么材料啊", blocked=True, ts=1000.0),
+        entry("这关我也想知道，掉什么材料", user="u3", nickname="丙", ts=1001.0),
+    ]
+
+    assert gate.evaluate("g1", messages).action == "join"
+
+
+@pytest.mark.asyncio
+async def test_watcher_records_blocked_message_without_joining() -> None:
+    """ignore 档：消息进上下文，但不评估、不接话。"""
+    cfg = AmbientConfig(quiet_gap_s=0.0, join_confidence=0.1)
+    buffer = AmbientBuffer(cfg)
+    gate = ParticipationGate(cfg)
+    calls: list[str] = []
+
+    async def on_join(ctx, decision, transcript):
+        calls.append("joined")
+        return "不该出现"
+
+    watcher = AmbientWatcher(buffer, gate, cfg, on_join=on_join)
+    watcher.observe("g1", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"), blocked=True)
+    await watcher.drain()
+
+    assert calls == []
+    assert buffer.recent("g1")[-1].blocked is True
+    assert buffer.recent("g1")[-1].ctx.text == "H12-4 掉什么材料啊"
+
+
+# ---------------------------------------------------------------------------
+# #4 分群观察期暂停主动发言 与 #6 分群接话信号动态分值
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_watcher_observation_period_pauses_ambient_and_auto_resumes(work_dir: Any) -> None:
+    """观察期内暂停 join / reply_to_me，满阈值后自动放行；observe_only=True 仍最高优先。"""
+    import time
+
+    from stellar.conversation.ambient import AmbientStore
+
+    clock = FakeClock(time.monotonic())
+    cfg = AmbientConfig(
+        observe_only=False,
+        observe_min_messages=3,
+        quiet_gap_s=0.0,
+        join_confidence=0.1,
+        cold_window_s=100_000.0,
+        dir=str(work_dir / "ambient"),
+        persist=True,
+    )
+    store = AmbientStore(cfg.dir)
+    buffer = AmbientBuffer(cfg, clock=clock, store=store)
+    gate = ParticipationGate(cfg, clock=clock, rng=lambda: 0.0)
+    joined: list[str] = []
+
+    async def on_join(ctx, decision, transcript):
+        joined.append(ctx.text)
+        return "收到"
+
+    watcher = AmbientWatcher(buffer, gate, cfg, on_join=on_join)
+    for i in range(2):
+        clock.advance(5.0)
+        watcher.observe("g-obs", make_ctx(text=f"H12-4 掉什么材料 {i}", origin="ambient"))
+        await watcher.drain()
+    assert joined == []
+    status_mid = watcher.observe_status("g-obs")
+    assert status_mid == {"active": True, "seen": 2, "target": 3, "observe_only": False}
+
+    # 重建 watcher 模拟重启，已观测计数从磁盘恢复
+    buffer2 = AmbientBuffer(cfg, clock=clock, store=store)
+    watcher2 = AmbientWatcher(buffer2, gate, cfg, on_join=on_join)
+    clock.advance(5.0)
+    watcher2.observe("g-obs", make_ctx(text="H12-4 掉什么材料 2", origin="ambient"))
+    await watcher2.drain()
+    assert len(joined) == 1
+    assert watcher2.observe_status("g-obs") == {"active": False, "seen": 3, "target": 3, "observe_only": False}
+
+    # 手动 observe_only=True 优先级高于观察期
+    cfg_manual = AmbientConfig(
+        observe_only=True,
+        observe_min_messages=1,
+        quiet_gap_s=0.0,
+        join_confidence=0.1,
+    )
+    watcher_manual = AmbientWatcher(
+        AmbientBuffer(cfg_manual),
+        ParticipationGate(cfg_manual, clock=FakeClock(), rng=lambda: 0.0),
+        cfg_manual,
+        on_join=on_join,
+    )
+    watcher_manual.observe("g-m", make_ctx(text="H12-4 掉什么材料？", origin="ambient"))
+    await watcher_manual.drain()
+    assert len(joined) == 1
+    assert watcher_manual.observe_status("g-m")["observe_only"] is True
+
+
+def test_watcher_observation_follows_style_messages_seen() -> None:
+    """observe_follow_style=True 时复用风格已见消息数作为观察门槛。"""
+    seen_map = {"g1": 2}
+    cfg = AmbientConfig(observe_only=False, observe_follow_style=True, quiet_gap_s=0.0)
+    watcher = AmbientWatcher(
+        AmbientBuffer(cfg),
+        ParticipationGate(cfg),
+        cfg,
+        seen_of=lambda gid: seen_map.get(gid, 0),
+        style_min_of=lambda _gid: 5,
+    )
+    assert watcher.observe_status("g1") == {"active": True, "seen": 2, "target": 5, "observe_only": False}
+
+    seen_map["g1"] = 5
+    assert watcher.observe_status("g1") == {"active": False, "seen": 5, "target": 5, "observe_only": False}
+
+
+def test_gate_applies_learned_signal_scale_and_manual_override() -> None:
+    """#6: 普通 join 吃 why_question 学习分值、question_bonus_scale 与人工覆盖；不影响 addressed。"""
+    base_cfg = AmbientConfig(cold_window_s=100_000.0)
+    learned = {"g1": {"why_question": 0.1}}
+    gate = ParticipationGate(
+        base_cfg,
+        clock=FakeClock(),
+        rng=lambda: 0.0,
+        join_scores_of=lambda gid: learned.get(gid, {}),
+    )
+    details: dict[str, float] = {}
+    score, _reason = gate.score_join(
+        entry("为啥今天掉率这么低", ts=1000.0),
+        (),
+        details=details,
+        learned_scores=learned["g1"],
+    )
+    assert details["question"] == pytest.approx(0.1)
+    assert score > 0
+
+    # 多问句词同时存在时，强疑问标点不按弱学习分拉低，保留默认问句加分
+    d_multi: dict[str, float] = {}
+    gate.score_join(
+        entry("为什么这关过不去？", ts=1000.0),
+        (),
+        details=d_multi,
+        learned_scores=learned["g1"],
+    )
+    assert d_multi["question"] == pytest.approx(_QUESTION_BONUS)
+
+    # 完整 evaluate 自动通过 join_scores_of 读取学习分值并应用人工覆盖与缩放倍率
+    cfg_override = base_cfg.model_copy(
+        update={
+            "question_bonus_scale": 0.5,
+            "join_score_overrides": {"why_question": 0.24},
+            "join_confidence": 0.1,
+        }
+    )
+    d_ov: dict[str, float] = {}
+    gate.score_join(
+        entry("为啥没人打这关", ts=1000.0),
+        (),
+        details=d_ov,
+        cfg=cfg_override,
+        learned_scores=learned["g1"],
+    )
+    assert d_ov["question"] == pytest.approx(0.12)
+
+    # addressed 点名不受 why_question 负分或零分影响
+    cfg_zero = base_cfg.model_copy(update={"question_bonus_scale": 0.0, "names": ["阿米娅"]})
+    gate_zero = ParticipationGate(cfg_zero, clock=FakeClock(), rng=lambda: 0.0)
+    decision = gate_zero.evaluate("g1", [entry("阿米娅 为什么", ts=1000.0)])
+    assert decision.action == "answer" and decision.reason == "addressed"

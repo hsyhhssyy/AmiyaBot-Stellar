@@ -417,6 +417,8 @@ def make_pipeline(
             groupkb=kwargs.get("groupkb"),
             # 回复记录：默认不记；显式传入才写（大多数用例不关心它）
             journal=kwargs.get("journal"),
+            # 屏蔽名单：默认没有；只有显式传入才判
+            blocklist=kwargs.get("blocklist"),
         )
 
     return _factory

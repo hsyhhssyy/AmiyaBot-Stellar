@@ -1,8 +1,8 @@
 """配置控制台：一个随进程启动的小型 HTTP 界面。
 
 页面分为**控制台**（运行状态与回复统计）、**系统配置**与**模型配置**（改 ``config.yaml``）、
-**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）、
-**知识库**、**群风格**（两份学习档案，数据来自组件自己的 ``snapshot()``）与
+**群聊管理**（群档案、模型组合、按群接话覆盖，以及两份学习档案的按群视图）、
+**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）与
 **表情包**（库、学习队列与批量操作，数据来自 :class:`StickerSource`）。
 写配置那部分的约束：
 
@@ -18,8 +18,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hmac
 import json
 import os
@@ -29,8 +27,6 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from email import policy
-from email.parser import BytesParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,18 +34,67 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 import yaml
-from pydantic import ValidationError
 
 from stellar import __version__
-from stellar.config import DEFAULT_CONFIG_PATH, LLMConfig, ProfilesSection, Settings, check_config, check_profiles
-from stellar.config.models import TTS_DEFAULT_BASE_URLS, ServerConfig, WebUIConfig
-from stellar.core.billing import BillingStore
+from stellar.config import (
+    DEFAULT_CONFIG_PATH,
+    GROUP_AMBIENT_FIELDS,
+    Blocklist,
+    GroupConfigStore,
+    LLMConfig,
+    Settings,
+    check_config,
+)
+from stellar.config.models import (
+    ServerConfig,
+    WebUIConfig,
+)
+from stellar.core.billing import BillingStore, day_of
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
-from stellar.integrations.tts import ModelVerseVoiceAdmin, ModelVerseVoiceError
-from stellar.stickers import UPDATE_EMPTY
-from stellar.webui.probe import chat_probe
-from stellar.webui.schema import SECTIONS, describe, describe_profile_fields, describe_servers, field_defaults
+from stellar.webui.groups_api import (
+    _ambient_from_raw as _ambient_from_raw,
+)
+from stellar.webui.groups_api import (
+    _behavior_from_raw as _behavior_from_raw,
+)
+from stellar.webui.groups_api import (
+    _GroupsStateMixin,
+)
+from stellar.webui.groups_api import (
+    _overridable_dump as _overridable_dump,
+)
+from stellar.webui.probe import chat_probe as chat_probe
+from stellar.webui.profiles_api import (
+    _llm_from_raw as _llm_from_raw,
+)
+from stellar.webui.profiles_api import (
+    _next_preset_id as _next_preset_id,
+)
+from stellar.webui.profiles_api import (
+    _next_profile_id as _next_profile_id,
+)
+from stellar.webui.profiles_api import (
+    _profile_choices as _profile_choices,
+)
+from stellar.webui.profiles_api import (
+    _ProfilesStateMixin,
+)
+from stellar.webui.schema import (
+    SECTIONS,
+    describe,
+    describe_servers,
+    field_defaults,
+)
+from stellar.webui.stickers_api import (
+    _sticker_image as _sticker_image,
+)
+from stellar.webui.stickers_api import (
+    _sticker_uploads as _sticker_uploads,
+)
+from stellar.webui.stickers_api import (
+    _StickersStateMixin,
+)
 from stellar.webui.yamlpatch import (
     SERVER_FIELD_ORDER,
     ConfigDocument,
@@ -75,6 +120,9 @@ _ASSET_TYPES = {
     ".woff2": "font/woff2",
 }
 MAX_BODY_BYTES = 512 * 1024
+# 群列表一次最多探测多少个群的「在群状态」：bot_state 是 30 QPM，多出来的群不探测，
+# 页面显示未知（不误标），点进详情再按单个群判定。
+GROUP_PROBE_LIMIT = 24
 MAX_STICKER_BODY_BYTES = 64 * 1024 * 1024
 MAX_STICKER_BYTES = 2 * 1024 * 1024
 MAX_STICKER_FILES = 50
@@ -89,7 +137,9 @@ _PATH_RE = re.compile(
     r"secrets\.[\w]+|webui\.[\w]+|[\w]+\.[\w]+"
     r"|mcp\.servers\[\d+\]\.[\w]+"
     r"|profiles\.items\[\d+\]\.(?:id|name|llm\.[\w]+)"
-    r"|profiles\.bindings\[\d+\]\.(?:group|profile)"
+    r"|profiles\.role_presets\[\d+\]\.(?:id|name|roles\.[\w]+)"
+    r"|profiles\.active"
+    r"|profiles\.bindings\[\d+\]\.(?:group|preset)"
     r")$"
 )
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -98,6 +148,11 @@ _POST_ROUTES = (
     "/api/save",
     "/api/profiles/save",
     "/api/profiles/test",
+    "/api/groups/ambient",
+    "/api/groups/config",
+    "/api/groups/self-tune/reset",
+    "/api/groups/delete",
+    "/api/groups/blocked",
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
@@ -116,10 +171,12 @@ _POST_ROUTES = (
 # 模型配置整段重写时的段落标题（段已存在时保留原注释，不会重复追加）
 _PROFILES_HEADER = """\
 # ----------------------------------------------------------------------------
-# 模型配置（由控制台维护）：给指定群换一套模型；未绑定的群用默认
-#   默认 = default 指定的 id；留空 = 上面的 llm 段
-#   bindings[].profiles 是有序兜底链：前面的调用失败就用下一档，链尾自动补默认模型
-#   在控制台「模型配置」页保存会重写本段，段外内容不受影响
+# 模型配置（由控制台维护）：模型预设 + 角色配置预设 + 群绑定
+#   items[]          模型预设：provider / model / key / 温度 / 思考档位
+#   role_presets[]   角色配置预设：一套「模型组合」，每个角色指向一个模型预设
+#   active           进程生效的组合；留空 = 上面的 llm 段
+#   bindings[].preset  群绑哪一套角色组合；调用失败由链尾的默认模型接手
+#   在控制台「模型配置 / 群聊管理」页保存会重写本段，段外内容不受影响
 # ----------------------------------------------------------------------------"""
 
 # 模型配置弹窗提交的模型字段（其余手写字段按 id 合并保留）
@@ -154,6 +211,9 @@ SECRET_PATHS = _secret_paths()
 # 它不再出现在系统配置里，但保存接口仍要放行）
 _ALLOWED_PATHS = {f"{section.id}.{item.key}" for section in SECTIONS for item in section.fields} | {
     f"llm.{key}" for key in LLMConfig.model_fields
+} | {
+    # 接话字段从系统配置搬到了群聊页：全局默认仍由同一个保存接口写回 ambient 段
+    f"ambient.{key}" for key in GROUP_AMBIENT_FIELDS
 }
 
 
@@ -162,6 +222,45 @@ def token_matches(expected: str, supplied: str) -> bool:
     if not expected:
         return True
     return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+
+# 公网暴露时短口令撑不过几小时字典扫：按来源 IP 记失败次数，超限先锁一段时间。
+# 只认对端地址不读 X-Forwarded-For——那个头可伪造；套反向代理时要在这里换成可信来源。
+_GATE_LOCK = threading.Lock()
+_GATE_FAILS: dict[str, tuple[int, float]] = {}
+_GATE_MAX_FAILS = 5
+_GATE_LOCK_S = 300.0
+_GATE_TRACK_MAX = 4096
+
+
+def _gate_prune(stamp: float) -> None:
+    """清掉已解封的来源，防止字典被扫端口的人越撑越大。"""
+    for ip, (_, until) in list(_GATE_FAILS.items()):
+        if until <= stamp:
+            _GATE_FAILS.pop(ip, None)
+
+
+def gate_failed(ip: str, *, now: float | None = None) -> int:
+    """记一次口令失败，返回剩余封禁秒数；0 表示这次照常按 401 处理。"""
+    stamp = time.monotonic() if now is None else now
+    with _GATE_LOCK:
+        if len(_GATE_FAILS) >= _GATE_TRACK_MAX:
+            _gate_prune(stamp)
+        count, until = _GATE_FAILS.get(ip, (0, 0.0))
+        if until > stamp:
+            return int(until - stamp) + 1
+        count += 1
+        if count >= _GATE_MAX_FAILS:
+            _GATE_FAILS[ip] = (0, stamp + _GATE_LOCK_S)
+            return int(_GATE_LOCK_S) + 1
+        _GATE_FAILS[ip] = (count, 0.0)
+        return 0
+
+
+def gate_reset(ip: str) -> None:
+    """口令正确时清空计数，免得正常用户被自己之前打错的几次拖累。"""
+    with _GATE_LOCK:
+        _GATE_FAILS.pop(ip, None)
 
 
 def _mask(value: str) -> dict[str, Any]:
@@ -195,26 +294,6 @@ def _parse_raw(text: str) -> tuple[dict[str, Any], str]:
     if not isinstance(loaded, dict):
         return {}, "顶层不是映射（key: value）结构"
     return loaded, ""
-
-
-def _profile_choices(raw: dict[str, Any]) -> list[dict[str, str]]:
-    """「学习模型配置」下拉的候选：留空 = 顶层模型，其余是 ``profiles.items`` 的 id。
-
-    从原始 yaml 读而不是从运行中的 settings：控制台看到的是文件里的现状，
-    刚加进去、还没重载的模型配置也要能选中。
-    """
-    choices = [{"value": "", "label": "顶层模型"}]
-    block = raw.get("profiles")
-    items = block.get("items") if isinstance(block, dict) else None
-    for entry in items if isinstance(items, list) else ():
-        if not isinstance(entry, dict):
-            continue
-        profile_id = str(entry.get("id") or "").strip()
-        if not profile_id:
-            continue
-        name = str(entry.get("name") or "").strip()
-        choices.append({"value": profile_id, "label": f"{name}（{profile_id}）" if name else profile_id})
-    return choices
 
 
 def _merge_servers(raw: dict[str, Any], servers: list[Any]) -> list[dict[str, Any]]:
@@ -303,22 +382,6 @@ def _save_blockers(
     return blockers
 
 
-def _next_profile_id(used: set[str]) -> str:
-    """给新建的模型配置分配 ``p1`` / ``p2``…；只保证本次提交内不重复。"""
-    index = 1
-    while f"p{index}" in used:
-        index += 1
-    return f"p{index}"
-
-
-def _llm_from_raw(raw: dict[str, Any]) -> LLMConfig:
-    """从文件里的 ``llm`` 段尽力取一份模型参数（只用于「key 是否复用」判断）。"""
-    block = raw.get("llm")
-    try:
-        return LLMConfig.model_validate(block if isinstance(block, dict) else {})
-    except ValidationError:
-        return LLMConfig()
-
 
 def _int_param(params: dict[str, list[str]], key: str, default: int, low: int, high: int) -> int:
     """取一个夹在 ``[low, high]`` 的整数查询参数；非法值退回默认值。"""
@@ -394,37 +457,8 @@ class StickerSource:
         return self.file(sticker_id)
 
 
-def _sticker_image(data: bytes) -> bool:
-    return (
-        data.startswith(b"\x89PNG\r\n\x1a\n")
-        or data.startswith((b"GIF87a", b"GIF89a", b"\xff\xd8\xff"))
-        or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
-    )
-
-
-def _sticker_uploads(content_type: str, body: bytes) -> list[bytes]:
-    """完整校验 multipart 后再入库，数量超限时不产生部分写入。"""
-    if len(body) > MAX_STICKER_BODY_BYTES:
-        raise ValueError("请求体最大 64MB")
-    if "\r" in content_type or "\n" in content_type:
-        raise ValueError("上传格式无效")
-    message = BytesParser(policy=policy.default).parsebytes(
-        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode() + body
-    )
-    if message.get_content_type() != "multipart/form-data" or not message.is_multipart() or message.defects:
-        raise ValueError("上传格式无效")
-    files = [part for part in message.iter_parts() if part.get_filename() is not None]
-    if not files:
-        raise ValueError("还没选文件")
-    if len(files) > MAX_STICKER_FILES:
-        raise ValueError("一次最多 50 个文件")
-    if any(part.is_multipart() or part.defects for part in files):
-        raise ValueError("上传格式无效")
-    return [part.get_payload(decode=True) or b"" for part in files]
-
-
 @dataclass
-class _State:
+class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
     """控制台共享的可变状态（写盘用锁串行，避免两次保存互相覆盖）。"""
 
     config_path: Path
@@ -435,6 +469,8 @@ class _State:
     # 回复记录：装配根创建的同一个实例（管线写、控制台读）。None = 记录关闭。
     journal: ReplyJournal | None = None
     billing: BillingStore | None = None
+    # 首屏的累计费用：账单按天存盘，全量扫一遍不便宜，5 秒轮询下缓存一会儿
+    _billing_cache: tuple[float, dict[str, Any]] | None = None
     # 实时运行态（并发占用、活跃会话数、MCP 探测结果）：由装配根注入的只读回调，
     # 控制台不反向 import 会话层，读不到也只是少一块信息。
     live: Callable[[], dict[str, Any]] | None = None
@@ -444,10 +480,19 @@ class _State:
     # 群名解析：装配完成后注入的同步目录（内部会投递回机器人事件循环）。
     # None = 救援模式或尚未装配，页面显示群标识。
     group_directory: Any | None = None
+    # 分群接话覆盖：与运行期共用的同一份 store，写盘后立即影响判定。
+    group_config: GroupConfigStore | None = None
+    # 分群观察期状态（由 AmbientWatcher.observe_status 注入）
+    observe_status: Callable[[str], dict[str, Any]] | None = None
+    # 分群屏蔽名单：与网关、主链路共用同一个实例
+    blocklist: Blocklist | None = None
     # 热重载：保存成功后由装配根提供的回调（内部投递回事件循环）。
     # None = 救援模式（没有运行中的组件），改动只能重启生效。
     reloader: Callable[[], dict[str, Any]] | None = None
-    lock: threading.Lock = threading.Lock()
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    _parsed_cache: tuple[tuple[int, int], dict[str, Any], str] | None = field(
+        default=None, init=False, repr=False
+    )
 
     # ------------------------------------------------------------------
     # 读
@@ -473,10 +518,31 @@ class _State:
         meta["seeded_from"] = "内置骨架"
         return _SKELETON, meta
 
+    def invalidate_parsed_cache(self) -> None:
+        """清空 YAML 解析缓存（写盘或重载后调用）。"""
+        self._parsed_cache = None
+
+    def _read_parsed(self) -> tuple[dict[str, Any], str]:
+        """带 ``(mtime_ns, size)`` 缓存的配置文件解析；未变动时免去重复 ``yaml.safe_load``。"""
+        with self.lock:
+            key: tuple[int, int] | None = None
+            try:
+                st = self.config_path.stat()
+                key = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                key = None
+            cached = getattr(self, "_parsed_cache", None)
+            if cached is not None and key is not None and cached[0] == key:
+                return cached[1], cached[2]
+        text, _meta = self.read_text()
+        parsed, err = _parse_raw(text)
+        with self.lock:
+            self._parsed_cache = (key, parsed, err) if key is not None else None
+        return parsed, err
     def snapshot(self) -> dict[str, Any]:
         """一次给全界面需要的东西：字段表、当前值、掩码、启动问题。"""
         text, meta = self.read_text()
-        raw, parse_error = _parse_raw(text)
+        raw, parse_error = self._read_parsed()
 
         values = field_defaults()
         masks: dict[str, dict[str, Any]] = {}
@@ -529,27 +595,12 @@ class _State:
     def _status(self) -> dict[str, Any]:
         settings = self.settings
         servers: list[dict[str, Any]] = []
-        model = ""
-        ai_profile = ""
-        ai_profiles = 0
-        ai_default_custom = False
-        groups_bound = 0
         if settings is not None:
-            model = settings.default_llm().model
-            ai_profile = settings.profile_name(settings.profiles.default)
-            ai_profiles = len(settings.profiles.items)
-            ai_default_custom = bool(settings.profiles.default)
-            groups_bound = len(settings.profiles.bindings)
             servers = [
                 {"name": item.name, "url": item.url, "enabled": item.enabled} for item in settings.behavior.mcp.servers
             ]
         return {
             "uptime_s": int(time.time() - self.started_at) if self.started_at else 0,
-            "model": model,
-            "ai_profile": ai_profile,
-            "ai_profiles": ai_profiles,
-            "ai_default_custom": ai_default_custom,
-            "groups_bound": groups_bound,
             "servers": servers,
             "boot_error": self.boot_error or "",
             "config_ok": self.settings is not None,
@@ -575,13 +626,41 @@ class _State:
             "now": time.time(),
             "status": self._status(),
             "live": self._live(),
-            "model": self._model_view(),
             "mcp": self._mcp_view(),
             "features": self._feature_view(),
             "stats": stats,
             "recent": recent,
             "system": self._system_view(),
+            "billing": self._billing_view(),
         }
+
+    def _billing_view(self) -> dict[str, Any]:
+        """首屏的总费用：全量累计 + 今日。30 秒内复用上一次结果。
+
+        账单是按天的 JSONL，全量求和要把所有文件读一遍；首屏每 5 秒轮询，
+        不缓存的话等于每 5 秒扫一次历史。
+        """
+        store = self.billing
+        if store is None:
+            return {"available": False}
+        now = time.time()
+        cached = self._billing_cache
+        if cached is not None and now - cached[0] < 30:
+            return cached[1]
+        today = day_of(now)
+        total = store.query(group_by="day", limit=1)
+        current = store.query(start=today, end=today, group_by="day", limit=1)
+        view = {
+            "available": True,
+            "total": total["cost"],
+            "requests": total["requests"],
+            "today": current["cost"],
+            "today_requests": current["requests"],
+            "unknown": total["unknown"],
+            "unpriced": total["unpriced"],
+        }
+        self._billing_cache = (now, view)
+        return view
 
     def expenses(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         def one(key: str, default: str = "") -> str:
@@ -684,99 +763,6 @@ class _State:
         _log.info(f"page reset name={name} group={target} removed={removed}")
         return HTTPStatus.OK, {"ok": True, "removed": removed, "group_id": target}
 
-    def sticker_page(self, params: dict[str, list[str]], *, stats: bool = False) -> dict[str, Any]:
-        source = self.stickers
-        if source is None:
-            return {
-                "ok": True, "available": False,
-                "reason": "没有装配这个组件（救援模式，或功能被关闭）", "items": [], "total": 0,
-            }
-        try:
-            if stats:
-                data = source.snapshot()
-            else:
-                data = source.page(
-                    status=(params.get("status") or [""])[0],
-                    q=(params.get("q") or [""])[0],
-                    offset=_int_param(params, "offset", 0, 0, 1000000),
-                    limit=_int_param(params, "limit", 60, 1, 200),
-                )
-            return {**data, "ok": True, "available": True}
-        except Exception as exc:
-            _log.warning(f"sticker read failed err={type(exc).__name__}: {exc}")
-            return {"ok": False, "available": True, "message": f"读取失败：{type(exc).__name__}"}
-
-    def sticker_import(self, content_type: str, body: bytes) -> tuple[int, dict[str, Any]]:
-        source = self.stickers
-        if source is None:
-            return HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有装配这个组件"}
-        try:
-            files = _sticker_uploads(content_type, body)
-        except ValueError as exc:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(exc)}
-        counts = dict.fromkeys(("added", "duplicate", "blocked", "invalid", "full"), 0)
-        try:
-            for data in files:
-                outcome = (
-                    source.add(data, source="import")
-                    if len(data) <= MAX_STICKER_BYTES and _sticker_image(data) else "invalid"
-                )
-                counts[outcome if outcome in counts else "invalid"] += 1
-        except Exception as exc:
-            _log.warning(f"sticker import failed err={type(exc).__name__}: {exc}")
-            return HTTPStatus.INTERNAL_SERVER_ERROR, {
-                "ok": False, **counts, "message": f"导入失败：{type(exc).__name__}",
-            }
-        return HTTPStatus.OK, {"ok": True, **counts}
-
-    def sticker_action(self, action: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        source = self.stickers
-        if source is None:
-            return HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有装配这个组件"}
-        sticker_id = payload.get("id")
-        # 整库操作不需要单条 id
-        if action not in ("clear", "relearn-all") and (
-            not isinstance(sticker_id, str) or not _STICKER_ID.fullmatch(sticker_id)
-        ):
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "表情 ID 无效"}
-        try:
-            if action == "clear":
-                if payload.get("confirm") is not True:
-                    return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "请确认清空"}
-                return HTTPStatus.OK, {"ok": True, "removed": source.clear()}
-            if action == "relearn-all":
-                if payload.get("confirm") is not True:
-                    return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "请确认全部重新学习"}
-                return HTTPStatus.OK, {"ok": True, "queued": source.relearn_all()}
-            if action == "update":
-                for key in ("meaning", "tone", "text_in_image"):
-                    if key in payload and not isinstance(payload[key], str):
-                        return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "标签格式无效"}
-                for key in ("emotions", "scenes"):
-                    if key in payload and (
-                        not isinstance(payload[key], list) or not all(isinstance(item, str) for item in payload[key])
-                    ):
-                        return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "标签格式无效"}
-                if "pinned" in payload and not isinstance(payload["pinned"], bool):
-                    return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "标签格式无效"}
-                verdict = source.update_tags(sticker_id, payload)
-                if verdict == UPDATE_EMPTY:
-                    return HTTPStatus.BAD_REQUEST, {
-                        "ok": False, "message": "含义、情绪、场景不能同时为空（全被过滤也一样）",
-                    }
-                changed = verdict == "ok"
-            elif action == "block":
-                changed = source.set_blocked(sticker_id, "人工拉黑")
-            elif action in ("unblock", "delete", "relearn"):
-                changed = getattr(source, action)(sticker_id)
-            else:
-                return HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有这个接口"}
-        except Exception as exc:
-            _log.warning(f"sticker action failed action={action} err={type(exc).__name__}: {exc}")
-            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"操作失败：{type(exc).__name__}"}
-        if not changed:
-            return HTTPStatus.NOT_FOUND, {"ok": False, "message": "这条记录不在了"}
-        return HTTPStatus.OK, {"ok": True}
 
     def _live(self) -> dict[str, Any]:
         if self.live is None:
@@ -786,26 +772,6 @@ class _State:
         except Exception as exc:  # 读不到实时状态不该让整页 500
             _log.debug(f"live view failed err={type(exc).__name__}: {exc}")
             return {"error": f"{type(exc).__name__}: {exc}"}
-
-    def _model_view(self) -> dict[str, Any]:
-        if self.settings is None:
-            return {}
-        llm = self.settings.behavior.llm
-        return {
-            "provider": llm.provider,
-            "model": llm.model,
-            "base_url": llm.base_url or "",
-            "vision": llm.vision_model or "",
-            "thinking": llm.thinking or "",
-            "effort": llm.reasoning_effort or "",
-            "join_thinking": llm.join_thinking or "",
-            "join_effort": llm.join_reasoning_effort or "",
-            "temperature": llm.temperature,
-            "max_tokens": llm.max_tokens,
-            "timeout_s": llm.timeout_s,
-            "max_retries": llm.max_retries,
-            "proxy": "on" if llm.effective_proxy else "off",
-        }
 
     def _mcp_view(self) -> dict[str, Any]:
         if self.settings is None:
@@ -852,9 +818,10 @@ class _State:
                 # 默认模型永远存在（顶层 llm），没有自定义模型配置也不算关闭
                 "state": "on" if self.settings is not None else "off",
                 "detail": (
-                    f"{len(self.settings.profiles.items)} 套 · 绑定 "
-                    f"{len(self.settings.profiles.bindings)} 群 · 默认 "
-                    f"{self.settings.profile_name(self.settings.profiles.default)}"
+                    f"{len(self.settings.profiles.items)} 套模型 · "
+                    f"{len(self.settings.profiles.role_presets)} 套组合 · 绑定 "
+                    f"{len(self.settings.profiles.bindings)} 群 · 生效 "
+                    f"{self.settings.active_preset_name()}"
                 )
                 if self.settings is not None
                 else "—",
@@ -1063,6 +1030,7 @@ class _State:
 
             try:
                 backup = write_config(self.config_path, document.text, self.backup_dir)
+                self.invalidate_parsed_cache()
             except OSError as exc:
                 return HTTPStatus.INTERNAL_SERVER_ERROR, {
                     "ok": False,
@@ -1088,449 +1056,6 @@ class _State:
     # ------------------------------------------------------------------
     # 模型配置：顶层默认模型 + 读写 ``profiles`` 段
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _llm_view(llm: dict[str, Any]) -> dict[str, Any]:
-        """一套模型参数的展示形态（默认模型卡与配置项共用，明文 key 只给掩码）。"""
-        return {
-            "provider": str(llm.get("provider") or "deepseek"),
-            "model": str(llm.get("model") or ""),
-            "base_url": str(llm.get("base_url") or ""),
-            "vision_model": str(llm.get("vision_model") or ""),
-            "temperature": llm.get("temperature", 0.3),
-            "max_tokens": llm.get("max_tokens", 0),
-            "thinking": str(llm.get("thinking") or ""),
-            "reasoning_effort": str(llm.get("reasoning_effort") or ""),
-            "timeout_s": llm.get("timeout_s", 60.0),
-            "max_retries": llm.get("max_retries", 2),
-            "proxy_enabled": bool(llm.get("proxy_enabled", False)),
-            "proxy": str(llm.get("proxy") or ""),
-            "billing_cache_hit": llm.get("billing_cache_hit"),
-            "billing_cache_miss": llm.get("billing_cache_miss"),
-            "billing_output": llm.get("billing_output"),
-            "billing_offpeak_cache_hit": llm.get("billing_offpeak_cache_hit"),
-            "billing_offpeak_cache_miss": llm.get("billing_offpeak_cache_miss"),
-            "billing_offpeak_output": llm.get("billing_offpeak_output"),
-            "billing_peak_hours": llm.get("billing_peak_hours", ""),
-            "billing_peak_days": llm.get("billing_peak_days", ""),
-            "api_key": _mask(str(llm.get("api_key") or "")),
-        }
-
-    # ------------------------------------------------------------------
-    # 音色管理（IndexTTS-2.5）：控制台上传参考音、登记与删除音色
-    # ------------------------------------------------------------------
-
-    def _voice_admin(self) -> tuple[ModelVerseVoiceAdmin | None, str]:
-        """按文件里当前的 ``tts`` 段造客户端——保存后不重启也能管理音色。"""
-        raw = _parse_raw(self.read_text()[0])[0]
-        tts = raw.get("tts")
-        tts = tts if isinstance(tts, dict) else {}
-        if str(tts.get("provider") or "") != "modelverse":
-            return None, "只有合成方式选 IndexTTS-2.5 时才能管理音色"
-        api_key = str(tts.get("api_key") or "").strip()
-        if not api_key:
-            return None, "先填「合成 Key」（ModelVerse 的 API Key）"
-        base = str(tts.get("base_url") or "").strip() or TTS_DEFAULT_BASE_URLS["modelverse"]
-        return ModelVerseVoiceAdmin(api_key, base_url=base), ""
-
-    def tts_voices(self) -> tuple[int, dict[str, Any]]:
-        """列出平台预设音色与自建音色。"""
-        admin, reason = self._voice_admin()
-        if admin is None:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": reason}
-        try:
-            voices = admin.list()
-        except ModelVerseVoiceError as exc:
-            return HTTPStatus.BAD_GATEWAY, {"ok": False, "message": str(exc)}
-        return HTTPStatus.OK, {"ok": True, **voices}
-
-    def create_tts_voice(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """上传参考音并登记成音色：一步完成，前端不必分两次请求。"""
-        admin, reason = self._voice_admin()
-        if admin is None:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": reason}
-
-        encoded = str(payload.get("audio") or "").strip()
-        if not encoded:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "还没选参考音"}
-        try:
-            audio = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "参考音数据不是合法的 base64"}
-        if len(audio) > MAX_VOICE_BYTES:
-            return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
-                "ok": False,
-                "message": f"参考音最大 15 MiB，当前 {len(audio) / 1024 / 1024:.1f} MiB",
-            }
-        try:
-            duration_ms = int(payload.get("duration_ms") or 0)
-        except (TypeError, ValueError):
-            duration_ms = 0
-        if duration_ms <= 0:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "读不出参考音时长，换一个文件再试"}
-
-        try:
-            created = admin.create(
-                str(payload.get("name") or ""),
-                audio,
-                str(payload.get("filename") or "reference.wav"),
-                duration_ms,
-            )
-        except ModelVerseVoiceError as exc:
-            return HTTPStatus.BAD_GATEWAY, {"ok": False, "message": str(exc)}
-        _log.info(f"tts voice created id={created['id']} name={created['name']} bytes={len(audio)}")
-        return HTTPStatus.OK, {"ok": True, **created}
-
-    def delete_tts_voice(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        admin, reason = self._voice_admin()
-        if admin is None:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": reason}
-        voice_id = str(payload.get("id") or "").strip()
-        if not voice_id:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺音色 ID"}
-        try:
-            admin.delete(voice_id)
-        except ModelVerseVoiceError as exc:
-            return HTTPStatus.BAD_GATEWAY, {"ok": False, "message": str(exc)}
-        _log.info(f"tts voice deleted id={voice_id}")
-        return HTTPStatus.OK, {"ok": True}
-
-    def profiles_view(self) -> dict[str, Any]:
-        """模型配置页的全部数据：文件里的现值 + 掩码 + 校验问题 + 弹窗字段表。
-
-        刻意读**文件**而不是启动期的 :class:`Settings`：保存后不重启也要看到
-        刚写进去的内容，否则用户会以为保存失败了。
-        """
-        text, meta = self.read_text()
-        raw, parse_error = _parse_raw(text)
-
-        block = raw.get("profiles")
-        block = block if isinstance(block, dict) else {}
-        items_raw = block.get("items")
-        items_raw = items_raw if isinstance(items_raw, list) else []
-        bindings_raw = block.get("bindings")
-        bindings_raw = bindings_raw if isinstance(bindings_raw, list) else []
-
-        profiles: list[dict[str, Any]] = []
-        for entry in items_raw:
-            if not isinstance(entry, dict):
-                continue
-            llm = entry.get("llm")
-            llm = llm if isinstance(llm, dict) else {}
-            profiles.append(
-                {
-                    "id": str(entry.get("id") or ""),
-                    "name": str(entry.get("name") or ""),
-                    **self._llm_view(llm),
-                    "bound": [],
-                }
-            )
-
-        bindings: list[dict[str, Any]] = []
-        for entry in bindings_raw:
-            if not isinstance(entry, dict):
-                continue
-            group = str(entry.get("group") or "").strip()
-            chain = entry.get("profiles")
-            if isinstance(chain, list):
-                chain = [str(item).strip() for item in chain if str(item).strip()]
-            else:
-                # 旧版单值写法：一个群一条绑定
-                legacy = str(entry.get("profile") or "").strip()
-                chain = [legacy] if legacy else []
-            if group:
-                bindings.append({"group": group, "profiles": chain})
-
-        bound: dict[str, list[str]] = {}
-        for binding in bindings:
-            for profile in binding["profiles"]:
-                bound.setdefault(profile, []).append(binding["group"])
-        for item in profiles:
-            item["bound"] = bound.get(item["id"], [])
-
-        base_llm = raw.get("llm")
-        base_llm = base_llm if isinstance(base_llm, dict) else {}
-        base = {**self._llm_view(base_llm), "bound": bound.get("", [])}
-
-        issues: list[dict[str, str]] = []
-        if not parse_error:
-            try:
-                section = ProfilesSection.model_validate(block)
-                issues = [_issue(item, "invalid") for item in check_profiles(section, _llm_from_raw(raw))]
-            except ValidationError as exc:
-                for error in exc.errors():
-                    location = ".".join(str(part) for part in (error.get("loc") or ()))
-                    issues.append(_issue(f"profiles.{location}：{error.get('msg', '取值非法')}", "invalid"))
-
-        return {
-            "ok": True,
-            "meta": {**meta, "parse_error": parse_error},
-            "default": str(block.get("default") or "").strip(),
-            "profiles": profiles,
-            "bindings": bindings,
-            # 群绑定只能选「群风格已记录」的群：至少说明这个群有历史、不是凭空填的 id
-            "style_groups": self._style_groups(),
-            "base": base,
-            "fields": describe_profile_fields(),
-            "issues": issues,
-        }
-
-    def group_names(self, group_ids: list[str]) -> dict[str, Any]:
-        """批量把群标识解析成群名；失败也返回 ``ok``，由前端用短标识兜底。"""
-        directory = self.group_directory
-        if directory is None:
-            return {"ok": True, "names": {}, "error": "群名称解析不可用（控制台未连上机器人）"}
-        try:
-            names, error = directory.resolve(group_ids)
-        except Exception as exc:  # 展示层失败不该让请求 500
-            return {"ok": True, "names": {}, "error": f"群名称解析失败（{type(exc).__name__}）"}
-        return {"ok": True, "names": names, "error": error}
-
-    def _style_groups(self) -> list[dict[str, Any]]:
-        """群风格已记录的群（按活跃度排序）；没装配风格组件时为空。"""
-        source = self.sources.get("style")
-        if source is None:
-            return []
-        try:
-            data = source.snapshot()
-        except Exception as exc:  # 读不到候选不该让整页失败
-            _log.debug(f"style groups failed err={type(exc).__name__}: {exc}")
-            return []
-        groups = data.get("groups") if isinstance(data, dict) else None
-        result: list[dict[str, Any]] = []
-        for item in groups or []:
-            if not isinstance(item, dict):
-                continue
-            group_id = str(item.get("group_id") or "").strip()
-            if not group_id:
-                continue
-            result.append(
-                {
-                    "id": group_id,
-                    "messages": int(item.get("messages_seen") or 0),
-                    "level": int(item.get("level") or 0),
-                    "level_text": str(item.get("level_text") or ""),
-                }
-            )
-        return result
-
-    def save_profiles(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """校验并整段重写 ``profiles``；其余段落逐字节不动。
-
-        ``api_key`` 的约定：字段**缺省** = 保持原值（界面不回显密钥），
-        显式传空串 = 清空（改成复用顶层 key），传非空 = 覆盖。
-        """
-        with self.lock:
-            text, _meta = self.read_text()
-            try:
-                loaded = yaml.safe_load(text)
-            except yaml.YAMLError as exc:
-                return HTTPStatus.CONFLICT, {
-                    "ok": False,
-                    "message": f"当前 config.yaml 无法解析，先手工修好再保存：{exc}",
-                }
-            raw = loaded if isinstance(loaded, dict) else {}
-
-            existing_block = raw.get("profiles")
-            existing_block = existing_block if isinstance(existing_block, dict) else {}
-            existing_items = existing_block.get("items")
-            existing_items = existing_items if isinstance(existing_items, list) else []
-            existing = {
-                str(entry["id"]): entry
-                for entry in existing_items
-                if isinstance(entry, dict) and entry.get("id")
-            }
-
-            # 缺哪个键就保留哪个：接口可以被单独调用（只改默认 / 只改绑定），
-            # 不能因为请求里没带 profiles 就把整段删掉。
-            replace_items = isinstance(payload.get("profiles"), list)
-            if replace_items:
-                items_payload = payload["profiles"]
-            else:
-                items_payload = existing_items
-            if isinstance(payload.get("bindings"), list):
-                bindings_payload = payload["bindings"]
-            else:
-                existing_bindings = existing_block.get("bindings")
-                bindings_payload = existing_bindings if isinstance(existing_bindings, list) else []
-            default = (
-                str(payload.get("default") or "").strip()
-                if "default" in payload
-                else str(existing_block.get("default") or "").strip()
-            )
-
-            used: set[str] = set()
-            built: list[dict[str, Any]] = []
-            for index, entry in enumerate(items_payload):
-                if not isinstance(entry, dict):
-                    continue
-                profile_id = str(entry.get("id") or "").strip() or _next_profile_id(used | set(existing))
-                if profile_id in used:
-                    return HTTPStatus.UNPROCESSABLE_ENTITY, {
-                        "ok": False,
-                        "message": f"模型配置 id 重复：{profile_id}",
-                        "issues": [
-                            {
-                                "path": f"profiles.items[{index}].id",
-                                "message": "id 必须唯一",
-                                "level": "invalid",
-                            }
-                        ],
-                    }
-                used.add(profile_id)
-
-                submitted = entry.get("llm")
-                submitted = submitted if isinstance(submitted, dict) else {}
-                # 只校验客户端提交的字段；原样透传的旧配置不该因为一条历史拼写错误
-                # 让「只改默认」这种请求整个失败（pydantic 会忽略未知键）。
-                if replace_items:
-                    unknown = sorted(set(submitted) - _PROFILE_LLM_FIELDS)
-                    if unknown:
-                        return HTTPStatus.BAD_REQUEST, {
-                            "ok": False,
-                            "message": f"模型配置 {profile_id} 含未知字段：{', '.join(unknown)}",
-                        }
-                old = existing.get(profile_id)
-                old_llm = old.get("llm") if isinstance(old, dict) and isinstance(old.get("llm"), dict) else {}
-                # 手写的高级字段（stop_sequences / extra_body / join_*）不在界面上，
-                # 按 id 合并保留；界面上有的字段以提交值为准（空串表示清空）。
-                llm = {**old_llm, **{key: value for key, value in submitted.items() if key in _PROFILE_LLM_FIELDS}}
-                built.append(
-                    {
-                        "id": profile_id,
-                        "name": str(entry.get("name") or "").strip() or profile_id,
-                        "llm": llm,
-                    }
-                )
-
-            bindings: list[dict[str, Any]] = []
-            for entry in bindings_payload:
-                if not isinstance(entry, dict):
-                    continue
-                group = str(entry.get("group") or "").strip()
-                submitted = entry.get("profiles")
-                if isinstance(submitted, list):
-                    chain = [str(item).strip() for item in submitted if str(item).strip()]
-                else:
-                    legacy = str(entry.get("profile") or "").strip()
-                    chain = [legacy] if legacy else []
-                if not group and not chain:
-                    continue
-                bindings.append({"group": group, "profiles": chain})
-
-            try:
-                section = ProfilesSection.model_validate(
-                    {"default": default, "items": built, "bindings": bindings}
-                )
-            except ValidationError as exc:
-                issues = []
-                for error in exc.errors():
-                    location = ".".join(str(part) for part in (error.get("loc") or ()))
-                    issues.append(_issue(f"profiles.{location}：{error.get('msg', '取值非法')}", "invalid"))
-                return HTTPStatus.UNPROCESSABLE_ENTITY, {
-                    "ok": False,
-                    "message": "模型配置里有非法项",
-                    "issues": issues,
-                }
-
-            issues = [_issue(item, "invalid") for item in check_profiles(section, _llm_from_raw(raw))]
-            if issues:
-                return HTTPStatus.UNPROCESSABLE_ENTITY, {
-                    "ok": False,
-                    "message": "按启动期的规则校验没通过",
-                    "issues": issues,
-                }
-
-            # exclude_none：null 在这里等于「用默认」，写出来只是噪声。
-            # 空串（例如被清空的 api_key）保留——它表达「不自己填，复用顶层 key」。
-            block = render_section("profiles", section.model_dump(exclude_unset=True, exclude_none=True))
-            document = ConfigDocument(text)
-            document.replace_section("profiles", block, header=_PROFILES_HEADER)
-            if not document.changed:
-                return HTTPStatus.OK, {"ok": True, "changed": False, "view": self.profiles_view()}
-
-            try:
-                backup = write_config(self.config_path, document.text, self.backup_dir)
-            except OSError as exc:
-                return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
-
-            _log.info(
-                f"profiles saved path={self.config_path} count={len(section.items)} "
-                f"bindings={len(section.bindings)} default={section.default or 'llm'} "
-                f"backup={backup.name if backup else '-'}"
-            )
-            reload = self._reload()
-            return HTTPStatus.OK, {
-                "ok": True,
-                "changed": True,
-                "backup": str(backup) if backup else "",
-                "reload": reload,
-                "restart_required": not reload.get("ok") or bool(reload.get("restart")),
-                # 视图在热更之后再取：模型配置卡要显示刚刚换成的那套
-                "view": self.profiles_view(),
-            }
-
-    def test_profile(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """用提交值（或已存配置）发一次最小补全，验证端点、密钥与模型能不能通。
-
-        读**文件**而不是运行中的 :class:`Settings`：刚保存、还没重启的配置也要能测。
-        提交里的 ``api_key`` 为空 = 沿用原值（这套自己的 key，其次顶层 ``llm.api_key``），
-        与界面「留空保持不变」的约定一致。
-        """
-        target = str(payload.get("id") or "").strip()
-        draft = payload.get("llm")
-        draft = draft if isinstance(draft, dict) else {}
-
-        raw = _parse_raw(self.read_text()[0])[0]
-        # 顶层 llm 既充当默认模型卡的底稿，也是这套配置没自己 key 时的回落来源
-        base_llm = raw.get("llm")
-        base_llm = base_llm if isinstance(base_llm, dict) else {}
-        base = _llm_from_raw(raw)
-
-        stored: dict[str, Any] = dict(base_llm)
-        if target:
-            block = raw.get("profiles")
-            items = block.get("items") if isinstance(block, dict) else None
-            entry = next(
-                (
-                    item
-                    for item in items or []
-                    if isinstance(item, dict) and str(item.get("id") or "").strip() == target
-                ),
-                None,
-            )
-            if entry is None:
-                return HTTPStatus.NOT_FOUND, {"ok": False, "message": f"没有这套模型配置：{target}"}
-            entry_llm = entry.get("llm") if isinstance(entry, dict) else None
-            stored = dict(entry_llm) if isinstance(entry_llm, dict) else {}
-        stored.update({key: value for key, value in draft.items() if key in _PROFILE_LLM_FIELDS})
-
-        try:
-            llm = LLMConfig.model_validate(stored)
-        except ValidationError as exc:
-            first = exc.errors()[0] if exc.errors() else {}
-            where = ".".join(str(part) for part in (first.get("loc") or ()))
-            message = f"{where}：{first.get('msg', '取值非法')}" if where else str(first.get("msg") or "取值非法")
-            return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": f"模型参数不合法 · {message}"}
-
-        api_key = (llm.api_key or "").strip() or (base.api_key or "").strip()
-        if not api_key:
-            return HTTPStatus.BAD_REQUEST, {
-                "ok": False,
-                "message": "没有可用的 API Key：先填这一套的 key，或先填默认模型的 key",
-            }
-        if not llm.model:
-            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "还没有填模型名"}
-
-        result = (
-            chat_probe(llm, api_key, billing=self.billing) if self.billing is not None else chat_probe(llm, api_key)
-        )
-        _log.info(
-            f"profile probe id={target or 'base'} model={llm.model} endpoint={result.get('endpoint')} "
-            f"proxy={'on' if result.get('proxy') else 'off'} ok={result.get('ok')} "
-            f"status={result.get('status')} ms={result.get('latency_ms')}"
-        )
-        return HTTPStatus.OK, result
 
     def _patch_servers(
         self,
@@ -1584,8 +1109,6 @@ class _State:
             except PatchError as exc:
                 failed.append({"path": f"mcp.servers[{index}]", "message": str(exc)})
         return wrote, failed
-
-
 class _Handler(BaseHTTPRequestHandler):
     """只认几个固定路由；不实现目录浏览，静态资源按白名单映射。"""
 
@@ -1692,9 +1215,32 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _authorized(self, query: dict[str, list[str]]) -> bool:
+    @property
+    def _client_ip(self) -> str:
+        """对端地址；单测里手搓的 handler 没有 socket 信息，按空来源处理。"""
+        addr = getattr(self, "client_address", None)
+        return addr[0] if addr else ""
+
+    def _gate(self, query: dict[str, list[str]]) -> bool:
+        """口令校验 + 失败限流；拒绝时响应已经发出去了，调用方直接 return。"""
+        if not self.token:
+            return True
         supplied = self.headers.get("X-Stellar-Token") or (query.get("token") or [""])[0]
-        return token_matches(self.token, supplied)
+        if token_matches(self.token, supplied):
+            gate_reset(self._client_ip)
+            return True
+        # 没有来源地址就无从按 IP 记账（单测里手搓的 handler），照旧只回 401
+        ip = self._client_ip
+        wait = gate_failed(ip) if ip else 0
+        if wait:
+            _log.warning(f"console gate locked ip={ip} wait={wait}s")
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"ok": False, "message": f"尝试过于频繁，{wait} 秒后再试", "auth": True, "retry_after": wait},
+            )
+            return False
+        self._json(HTTPStatus.UNAUTHORIZED, {"ok": False, "message": "需要访问口令", "auth": True})
+        return False
 
     # ------------------------------------------------------------------
 
@@ -1717,8 +1263,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not route.startswith("/api/"):
             self._json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有这个页面"})
             return
-        if not self._authorized(query):
-            self._json(HTTPStatus.UNAUTHORIZED, {"ok": False, "message": "需要访问口令", "auth": True})
+        if not self._gate(query):
             return
 
         if route == "/api/bootstrap":
@@ -1733,6 +1278,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._sticker_binary(route[len("/api/stickers/file/") :])
         elif route == "/api/profiles":
             self._json(HTTPStatus.OK, self.state.profiles_view())
+        elif route == "/api/groups":
+            self._json(HTTPStatus.OK, self.state.groups_view())
+        elif route == "/api/groups/detail":
+            group = (query.get("group") or [""])[0]
+            status, body = self.state.group_detail(group)
+            self._json(status, body)
+        elif route == "/api/groups/membership":
+            raw_ids = (query.get("ids") or [""])[0]
+            ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:GROUP_PROBE_LIMIT]
+            self._json(HTTPStatus.OK, self.state.group_membership(ids))
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]
@@ -1774,8 +1329,7 @@ class _Handler(BaseHTTPRequestHandler):
         if route not in _POST_ROUTES:
             self._json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "没有这个接口"})
             return
-        if not self._authorized(query):
-            self._json(HTTPStatus.UNAUTHORIZED, {"ok": False, "message": "需要访问口令", "auth": True})
+        if not self._gate(query):
             return
 
         if route == "/api/stickers/import":
@@ -1804,6 +1358,26 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/tts/voices/delete":
             status, body = self.state.delete_tts_voice(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/ambient":
+            status, body = self.state.save_group_ambient(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/config":
+            status, body = self.state.save_group_config(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/self-tune/reset":
+            status, body = self.state.reset_group_self_tune(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/delete":
+            status, body = self.state.delete_group(payload)
+            self._json(status, body)
+            return
+        if route == "/api/groups/blocked":
+            status, body = self.state.save_blocked(payload)
             self._json(status, body)
             return
         if route == "/api/profiles/save":
@@ -1911,6 +1485,18 @@ class ConsoleHandle:
     def attach_group_names(self, directory: Any) -> None:
         """注入群名目录（装配完成后才有 API 与事件循环）。"""
         self.server.state.group_directory = directory  # type: ignore[attr-defined]
+
+    def attach_group_config(self, store: GroupConfigStore) -> None:
+        """注入分群配置 store：与运行期共用同一实例，写盘即生效。"""
+        self.server.state.group_config = store  # type: ignore[attr-defined]
+
+    def attach_observe_status(self, fn: Callable[[str], dict[str, Any]]) -> None:
+        """注入分群观察期状态回调：供群聊列表与详情页展示进度。"""
+        self.server.state.observe_status = fn  # type: ignore[attr-defined]
+
+    def attach_blocklist(self, store: Blocklist) -> None:
+        """注入屏蔽名单：网关与主链路用的是同一份内存。"""
+        self.server.state.blocklist = store  # type: ignore[attr-defined]
 
     def attach_reload(self, reloader: Callable[[], dict[str, Any]]) -> None:
         """注入热重载回调；保存成功后同步调用，返回值原样给前端。"""

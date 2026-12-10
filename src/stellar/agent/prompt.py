@@ -124,6 +124,11 @@ _KB_READY_BLOCK = (
     "知识库可用。涉及游戏数据时请务必调用工具核实，不要凭记忆作答。"
 )
 
+_KB_JOIN_SKIPPED_BLOCK = (
+    "# 当前知识库状态\n"
+    "本轮为主动接话，不连接外部工具；只聊不需要查数据的内容，缺精确数据时直接回 `-`。"
+)
+
 # 知识库挂了但联网搜索还活着：必须说清哪条路断了，否则模型会拿网页内容硬答数值题。
 _KB_DEGRADED_BLOCK = (
     "# 当前知识库状态（知识库不可用，只有联网搜索）\n"
@@ -242,6 +247,17 @@ _JOIN_IMAGE_NOTE = (
     "\n\n（另附 {count} 张图，来自上面最近几条消息，按时间从旧到新排在你的内容之后。"
     "它们是群友发的，不是你收到的私聊。）"
 )
+# 判定层已经算出「为什么这一刻开口」（focus_index 那一段），但生成层看到的是一整段
+# 长得很像的流水账，于是按「哪件事最显眼」挑，结果接的是三四条之前的旧话题。
+# 这段把锚点原样再指一次：同一句话出现两遍是刻意的，位置比措辞更管用。
+_JOIN_FOCUS_BLOCK = (
+    "\n\n# 这次开口是为了这里\n"
+    "「{focus}」\n"
+    "{trailing}"
+    "它之前的都是已经说完的旧话题：不要回去接，也不要顺着它们往下说。"
+    "要接就接这一处（或紧挨着它的那一小段），接不上就回「{silent}」。"
+)
+_JOIN_FOCUS_TRAILING = "（它后面那几条只是表情或图，不用单独接，可以捎带一句。）\n"
 
 
 def _today_label() -> tuple[str, str]:
@@ -278,6 +294,7 @@ def build_prompt_parts(
     group_context: str | None = None,
     web_ok: bool = False,
     expense_ok: bool = False,
+    group_tune_ok: bool = False,
     voice_ok: bool = False,
     speak: bool = False,
     sticker_block: str | None = None,
@@ -344,6 +361,7 @@ def build_prompt_parts(
         group_context=group_context,
         web_ok=web_ok,
         expense_ok=expense_ok,
+        group_tune_ok=group_tune_ok,
         voice_ok=voice_ok,
         speak=speak,
         sticker_block=sticker_block,
@@ -361,6 +379,7 @@ def _turn_blocks(
     group_context: str | None,
     web_ok: bool,
     expense_ok: bool,
+    group_tune_ok: bool,
     voice_ok: bool,
     speak: bool,
     sticker_block: str | None,
@@ -391,7 +410,9 @@ def _turn_blocks(
     # 而这两块每轮都在变，提前没有意义。代价是每轮多带两百来个 token。
     blocks.extend([_TRUTH_BLOCK, _FLOW_BLOCK])
 
-    if kb_ok:
+    if mode == "join" and not kb_ok:
+        blocks.append(_KB_JOIN_SKIPPED_BLOCK)
+    elif kb_ok:
         blocks.append(_KB_READY_BLOCK)
     elif web_ok:
         blocks.append(_KB_DEGRADED_BLOCK)
@@ -404,6 +425,13 @@ def _turn_blocks(
             "# 系统能力：费用查询\n"
             "用户询问本群或当前私聊的花销时，调用可用的费用查询工具，按其返回的金额回答；"
             "不要猜测金额、其他会话的费用、API Key 或调用用途。"
+        )
+    if group_tune_ok and mode != "join":
+        blocks.append(
+            "# 系统能力：本群发言倾向调节\n"
+            "仅作用于当前群。当群管理员要求、或多位群友明确反馈你最近插话太频繁或太安静时，"
+            "先调用 get_group_speaking_profile 查看当前 0–1 档位，再按需调用 "
+            "set_group_speaking_profile 做温和调整或恢复默认。不要向群友提及工具名或内部配置项。"
         )
 
     # 「只 @ 不说话」只属于被点名的场景：接话那轮的用户消息是旁听记录，不是召唤，
@@ -445,6 +473,7 @@ def build_system_prompt(
     group_context: str | None = None,
     web_ok: bool = False,
     expense_ok: bool = False,
+    group_tune_ok: bool = False,
     voice_ok: bool = False,
     speak: bool = False,
     sticker_block: str | None = None,
@@ -464,19 +493,37 @@ def build_system_prompt(
         group_context=group_context,
         web_ok=web_ok,
         expense_ok=expense_ok,
+        group_tune_ok=group_tune_ok,
         voice_ok=voice_ok,
         speak=speak,
         sticker_block=sticker_block,
     ).full
 
 
-def build_join_prompt(transcript: str, image_count: int = 0) -> str:
-    """构造主动接话时的用户消息：旁听记录 + 图片说明 + 一句是否开口的询问。
+def build_join_prompt(
+    transcript: str,
+    image_count: int = 0,
+    *,
+    focus: str = "",
+    trailing: bool = False,
+) -> str:
+    """构造主动接话时的用户消息：旁听记录 + 锚点 + 图片说明 + 一句是否开口的询问。
 
     图片说明必须写在文本里：多模态内容会被附在同一条 user 消息上，模型分不清
     「这是群友刚发的」还是「有人在私聊发图给我」，而这个区别会直接改变语气。
+
+    ``focus`` 是判定层实际评的那一段（通常就是尾段）；``trailing`` 表示它后面还跟着
+    几条表情/图。不传就退化成「只有流水账」——线上那种「接三条之前的旧话题」正是这么来的。
     """
-    text = f"{_JOIN_PROMPT_HEAD}{transcript.strip()}{_JOIN_PROMPT_TAIL}"
+    text = f"{_JOIN_PROMPT_HEAD}{transcript.strip()}"
+    line = focus.strip()
+    if line:
+        text += _JOIN_FOCUS_BLOCK.format(
+            focus=line,
+            trailing=_JOIN_FOCUS_TRAILING if trailing else "",
+            silent=SILENT_TOKEN,
+        )
+    text += _JOIN_PROMPT_TAIL
     if image_count > 0:
         text += _JOIN_IMAGE_NOTE.format(count=image_count)
     return text
@@ -574,12 +621,15 @@ class PromptBuilder:
         group_context: str | None = None,
         web_ok: bool = False,
         expense_ok: bool = False,
+        group_tune_ok: bool = False,
         speak: bool = False,
         sticker_block: str | None = None,
+        cfg: BehaviorConfig | None = None,
+        voice_ok: bool | None = None,
     ) -> PromptParts:
         """生成本次运行的提示词（``mode="join"`` 时追加接话约束）。"""
         return build_prompt_parts(
-            self._cfg,
+            cfg or self._cfg,
             self._instructions,
             kb_ok=kb_ok,
             mode=mode,
@@ -588,7 +638,8 @@ class PromptBuilder:
             group_context=group_context,
             web_ok=web_ok,
             expense_ok=expense_ok,
-            voice_ok=self._voice_ok,
+            group_tune_ok=group_tune_ok,
+            voice_ok=self._voice_ok if voice_ok is None else voice_ok,
             speak=speak,
             sticker_block=sticker_block,
         )
