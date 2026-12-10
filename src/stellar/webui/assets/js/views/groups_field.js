@@ -94,6 +94,10 @@
       },
     },
     methods: {
+      onLinesUpdate(raw) {
+        const lines = String(raw || "").split(/\r?\n/);
+        this.$emit("update:value", lines.map((line) => line.trim()).filter(Boolean));
+      },
       onJsonUpdate(raw) {
         this.jsonDraft = raw;
         const trimmed = String(raw || "").trim();
@@ -170,7 +174,7 @@
             :value="linesText"
             :disabled="!overridden && toggleable"
             spellcheck="false"
-            @update:value="(v) => $emit('update:value', String(v || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean))"
+            @update:value="onLinesUpdate"
           />
           <div v-else-if="field.kind === 'json'" class="stack" style="gap: 4px; width: 100%">
             <n-input

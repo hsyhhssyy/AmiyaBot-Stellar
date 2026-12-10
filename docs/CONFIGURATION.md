@@ -645,6 +645,7 @@ npm --prefix frontend run build
   更多选项或 `dropdown=True`（如语音合成方式的长选项名）用下拉，避免控件超出列宽；
   `tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
   「已设置 · 尾号」+ 清除。
+  群聊管理的多行列表每行一项，保存时去掉行首尾空白和空行。
 - 选项不在配置枚举里、而来自运行时数据的字段写 `options_from`（目前只有 `profiles`：
   `stickers.learn_profile` 从 `profiles.items` 取候选，控制台在 `/api/config` 的
   `profileChoices` 里给）。这类字段恒用下拉，不因选项少而退化成分段按钮。
