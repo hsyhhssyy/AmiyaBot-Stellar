@@ -117,16 +117,23 @@ src/stellar/
 │   ├── interaction.py   按钮回调（INTERACTION_CREATE）解析（纯数据）
 │   ├── tickets.py       按钮票据：归属用户 + 有效期（纯数据）
 │   ├── control.py       群级静默期（被 @ 说「闭嘴」之后）
-│   ├── ambient.py       群聊旁听缓冲 + 参与闸门 + debounce
+│   ├── ambient.py       旁听参与闸门与重导出门面（store / watcher 拆在同目录）
+│   ├── ambient_store.py 旁听数据结构、缓冲窗口与合并后台落盘
+│   ├── ambient_watcher.py  旁听 debounce 调度与接话执行
 │   ├── judge.py         灰区判官：放行之后、调模型之前的一次二分类
 │   ├── style.py         群风格采样 / 归纳 / 注入
 │   ├── groupkb.py       群记忆：采样 / 归纳 / 检索 / 注入
-│   └── pipeline.py      单条消息编排 + SessionGate + 内置命令 + 主动接话
+│   ├── pipeline.py      单条消息编排与内置命令门面
+│   ├── pipeline_ambient.py  主动接话、观察跳过记录与旁听上下文拼装
+│   └── pipeline_helpers.py  纯辅助函数、SessionGate 与 ConcurrencyLimiter
 ├── persona/
 │   ├── amiya.md         人设长提示词（外置，改语气只改这里）
 │   └── loader.py        读取 + 缓存 + 兜底
 ├── webui/               控制台（标准库 http.server；前端是入库的 Vue 3 + Naive UI 静态资源）
-│   ├── server.py        路由与数据接口：控制台 / 系统配置 / 模型配置 / 群聊管理 / 回复记录 / 表情包
+│   ├── server.py        HTTP 服务、状态核心与 YAML 解析缓存
+│   ├── groups_api.py    群聊管理页接口（分群配置 / 观察状态 / 自调节撤销 / 屏蔽）
+│   ├── profiles_api.py  模型配置页接口（预设 / 角色组合 / 连通测试）
+│   ├── stickers_api.py  表情包与音色管理页接口
 │   ├── schema.py        字段表：分组、标签、控件类型（默认值、约束与说明文字取自 config/models.py）
 │   ├── yamlpatch.py     文本级补丁：改值不丢注释
 │   ├── probe.py         模型配置页「测试连接」的连通性探测

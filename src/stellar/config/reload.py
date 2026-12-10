@@ -22,7 +22,6 @@ _RESTART_SECTIONS: dict[str, str] = {
     "secrets": "QQ 凭据在启动时完成握手",
     "webui": "配置台的监听端口与口令在启动时绑定",
     "mcp": "MCP 连接与工具清单在启动时探测",
-    "media": "媒体回调服务与下载选项在启动时绑定",
 }
 
 # 段内个别字段不能热更（同段其余字段可以）
@@ -39,6 +38,10 @@ _RESTART_FIELDS: dict[str, str] = {
     # 这两项在装配时用来建 HTTP 连接池，改完不重建就一直用旧值
     "images.timeout_s": "图片抓取器的连接池在装配时创建",
     "images.use_env_proxy": "图片抓取器的连接池在装配时创建",
+    "media.host": "媒体回调服务在启动时绑定",
+    "media.port": "媒体回调服务在启动时绑定",
+    "media.download_images": "媒体下载方式在网关装配时绑定",
+    "media.download_timeout": "媒体下载超时在网关装配时绑定",
 }
 
 # 字段已原地写入，但持有连接/实例的组件要重建才是真的生效

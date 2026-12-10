@@ -31,6 +31,7 @@ import ipaddress
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -677,10 +678,35 @@ class WebToolSession:
         self._cfg = cfg
         self._cfg_of = cfg_of
         self._client = client or WebSearchClient(cfg, api_key, billing=billing)
-        # 本轮（一次 Agent 运行）的调用计数，由 CompositeToolProvider 在 open_sessions 时清零。
+        # 本轮（一次 Agent 运行）的调用计数存进任务级 ContextVar，避免并发跑多轮时串扰。
         # 单轮上限是「同一话题反复搜」最可靠的一道闸：提示词只能劝，计数能拦。
-        self._turn_searches = 0
-        self._turn_fetches = 0
+        self._turn_var: ContextVar[list[int] | None] = ContextVar(
+            f"web_turn_{id(self)}",
+            default=None,
+        )
+
+    def _turn_counts(self) -> list[int]:
+        counts = self._turn_var.get()
+        if counts is None:
+            counts = [0, 0]
+            self._turn_var.set(counts)
+        return counts
+
+    @property
+    def _turn_searches(self) -> int:
+        return self._turn_counts()[0]
+
+    @_turn_searches.setter
+    def _turn_searches(self, value: int) -> None:
+        self._turn_counts()[0] = int(value)
+
+    @property
+    def _turn_fetches(self) -> int:
+        return self._turn_counts()[1]
+
+    @_turn_fetches.setter
+    def _turn_fetches(self, value: int) -> None:
+        self._turn_counts()[1] = int(value)
 
     def _current_cfg(self) -> WebSearchConfig:
         """按当前会话上下文解析有效的联网配置（私聊/频道用全局，群聊支持按群覆盖）。"""
@@ -700,9 +726,8 @@ class WebToolSession:
         return self._client.configured
 
     def begin_run(self) -> None:
-        """每轮 Agent 运行开始前重置本轮计数（``CompositeToolProvider`` 负责调用）。"""
-        self._turn_searches = 0
-        self._turn_fetches = 0
+        """每轮 Agent 运行开始前重置本轮任务级计数（``CompositeToolProvider`` 负责调用）。"""
+        self._turn_var.set([0, 0])
 
     async def list_tools(self) -> list[MCPToolInfo]:
         """暴露的工具清单（当前会话 ``enabled=false`` 时不暴露；``allow_fetch=False`` 时只有搜索）。"""
@@ -752,18 +777,19 @@ class WebToolSession:
         if not cfg.enabled:
             return ToolResult(text="当前会话未启用联网搜索。", is_error=True)
         args = dict(arguments or {})
+        counts = self._turn_counts()
         if name == "web_search":
             limit = max(1, int(cfg.max_searches_per_turn))
-            if self._turn_searches >= limit:
+            if counts[0] >= limit:
                 _log.info(f"web turn cap kind=search limit={limit}")
                 return ToolResult(
                     text=(
-                        f"这一轮已经搜过 {self._turn_searches} 次了，先用已有结果回答；"
+                        f"这一轮已经搜过 {counts[0]} 次了，先用已有结果回答；"
                         "确实还缺什么，就在回答里说明缺什么，不要换关键词再搜一遍。"
                     ),
                     is_error=True,
                 )
-            self._turn_searches += 1
+            counts[0] += 1
             raw_count = _as_int(args.get("count"))
             raw_content = _as_bool(args.get("need_content"))
             return await self._client.search(
@@ -776,13 +802,13 @@ class WebToolSession:
             if not cfg.allow_fetch:
                 return ToolResult(text="网页抓取已关闭（web.allow_fetch=false），只能用搜索。", is_error=True)
             limit = max(1, int(cfg.max_fetches_per_turn))
-            if self._turn_fetches >= limit:
+            if counts[1] >= limit:
                 _log.info(f"web turn cap kind=fetch limit={limit}")
                 return ToolResult(
-                    text=f"这一轮已经抓过 {self._turn_fetches} 个页面了，先用已有内容回答。",
+                    text=f"这一轮已经抓过 {counts[1]} 个页面了，先用已有内容回答。",
                     is_error=True,
                 )
-            self._turn_fetches += 1
+            counts[1] += 1
             return await self._client.fetch(
                 str(args.get("url") or ""),
                 max_chars=int(cfg.max_fetch_chars),

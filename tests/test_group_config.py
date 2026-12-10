@@ -274,3 +274,40 @@ def test_auto_discovered_sections_and_global_only_guards(tmp_path: Path) -> None
     with pytest.raises(GroupConfigConflictError) as exc_info:
         store.patch_group("g-1", set_sections={"ambient": {"cooldown_s": 90.0}}, expected_version=cur_ver + 10)
     assert exc_info.value.actual == cur_ver
+
+
+def test_resolve_cache_and_revalidate_on_global_change(tmp_path: Path) -> None:
+    """resolve 缓存复用合并对象；全局变化后立即失效且 revalidate 清理冲突覆盖。"""
+    base = BehaviorConfig(
+        ambient=AmbientConfig(join_confidence=0.25, addressed_confidence=0.15),
+        tts=TTSConfig(enabled=True, provider="deepseek", api_key="k-tts"),
+    )
+    store = GroupConfigStore(tmp_path / "group-config", base)
+    store.patch_group(
+        "g-cache",
+        set_sections={
+            "ambient": {"cooldown_s": 90.0},
+            "tts": {"voice_id": "stella"},
+        },
+    )
+
+    first = store.resolve("g-cache")
+    second = store.resolve("g-cache")
+    assert first is second
+
+    # 原地热重载改全局字段后立即失效并反映新默认值
+    base.ambient.cooldown_s = 120.0
+    base.ambient.join_confidence = 0.05  # 使 addressed_confidence(0.15) 不合法
+    third = store.resolve("g-cache")
+    assert third is not first
+
+    # 切换全局 tts 服务商为 modelverse（支持 speed，但假设先验证跨段重检）或清理失效字段
+    changed = store.revalidate()
+    # deepseek -> modelverse 也会在切换后生效；首先检查 ambient 没被误删
+    assert "g-cache" not in changed or store.resolve("g-cache").ambient.cooldown_s == 90.0
+
+    # 全局把 tts.provider 改成 amiya 后，deepseek 的 voice_id 不被支持，revalidate 自动剥离
+    base.tts.provider = "amiya"
+    changed_tts = store.revalidate()
+    assert "g-cache" in changed_tts
+    assert "tts" not in store.override_sections("g-cache")

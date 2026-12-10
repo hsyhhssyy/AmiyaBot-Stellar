@@ -664,3 +664,29 @@ def test_prompt_defaults_to_no_search() -> None:
     assert "同一话题只搜一次" in prompt
     assert "题外话" in prompt
     assert prompt.index("默认不搜") < prompt.index("怎么搜")
+
+
+async def test_web_tool_turn_quotas_are_isolated_across_concurrent_tasks() -> None:
+    """并发运行多个 Agent 轮次时，各自的任务级 ContextVar 单轮配额互不重置或串扰。"""
+    from stellar.integrations.websearch import WebToolSession
+
+    cfg = WebSearchConfig(enabled=True, api_key="k", max_searches_per_turn=1)
+    session = WebToolSession(cfg, "k")
+
+    async def fake_search(*_args: Any, **_kwargs: Any) -> Any:
+        await asyncio.sleep(0.02)
+        from stellar.core.contracts import ToolResult
+
+        return ToolResult("ok")
+
+    session._client.search = fake_search  # type: ignore[method-assign]
+
+    async def worker() -> tuple[bool, bool]:
+        session.begin_run()
+        r1 = await session.call("web_search", {"query": "a"}, timeout_s=5.0)
+        r2 = await session.call("web_search", {"query": "b"}, timeout_s=5.0)
+        return r1.is_error, r2.is_error
+
+    left, right = await asyncio.gather(worker(), worker())
+    assert left == (False, True)
+    assert right == (False, True)

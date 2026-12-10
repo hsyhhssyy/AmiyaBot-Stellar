@@ -789,6 +789,7 @@ class StyleLearner:
         self._store = store or StyleStore(cfg.dir)
         self._clock = clock
         self._profiles: OrderedDict[str, StyleProfile] = OrderedDict()
+        self._seen_cache: dict[str, int] = {}
         self._samples: dict[str, deque[StyleSample]] = {}
         self._signal_samples: dict[str, deque[_SignalCandidate]] = {}
         self._pending: dict[str, int] = {}
@@ -838,6 +839,7 @@ class StyleLearner:
 
         profile = self._profile(group_id)
         profile.messages_seen += 1
+        self._seen_cache[group_id] = profile.messages_seen
 
         bucket = self._samples.get(group_id)
         if bucket is None:
@@ -927,15 +929,24 @@ class StyleLearner:
         self._signal_samples.pop(group_id, None)
         self._pending.pop(group_id, None)
         self._last_distill.pop(group_id, None)
+        self._seen_cache.pop(group_id, None)
         removed = self._store.delete(group_id)
         return existed or removed
 
     def messages_seen(self, group_id: str) -> int:
-        """该群累计曝光量（内存优先，缺失时只读磁盘一次）。"""
+        """该群累计曝光量（内存优先，未加载群仅首次探测磁盘后缓存）。"""
+        if not group_id:
+            return 0
         profile = self._profiles.get(group_id)
-        if profile is None and group_id:
-            profile = self._store.load(group_id, self._cfg_for(group_id).blocked_words)
-        return profile.messages_seen if profile else 0
+        if profile is not None:
+            return profile.messages_seen
+        cached = self._seen_cache.get(group_id)
+        if cached is not None:
+            return cached
+        loaded = self._store.load(group_id, self._cfg_for(group_id).blocked_words)
+        count = loaded.messages_seen if loaded is not None else 0
+        self._seen_cache[group_id] = count
+        return count
 
     def join_scores_for(self, group_id: str) -> dict[str, float]:
         """该群已达样本门槛的接话信号学习分值（``{signal: group_bonus}``）。"""
@@ -1070,9 +1081,11 @@ class StyleLearner:
 
         loaded = self._store.load(group_id, self._cfg_for(group_id).blocked_words)
         profile = loaded or StyleProfile(group_id=group_id)
+        self._seen_cache[group_id] = profile.messages_seen
         self._profiles[group_id] = profile
         while len(self._profiles) > max(1, int(self._cfg.max_groups)):
-            self._profiles.popitem(last=False)
+            evicted_id, evicted = self._profiles.popitem(last=False)
+            self._seen_cache[evicted_id] = evicted.messages_seen
         return profile
 
     # ---------- 归纳 ----------

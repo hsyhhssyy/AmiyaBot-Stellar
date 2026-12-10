@@ -113,6 +113,8 @@ class AppContext:
             await client.aclose()
         await self.images.aclose()
         await self.prefetcher.aclose()
+        if self.billing is not None:
+            self.billing.close()
 
     async def serve(self) -> None:
         """启动机器人长驻，退出时保证资源释放。"""
@@ -677,8 +679,8 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
         context.style.set_llm(context.llm)
         context.groupkb.set_llm(context.llm)
     # 判官实例是装配时建的：主模型变了要重装；开关改为按群判定，实例常备不回收
+    store = getattr(context, "group_config", None)
     if "llm" in rebuilt or "ambient.judge_enabled" in plan.hot:
-        store = getattr(context, "group_config", None)
         context.watcher.set_judge(
             LLMJudge(
                 context.llm,
@@ -687,6 +689,10 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
                 cfg_of=store.ambient_for if store is not None else None,
             )
         )
+    if store is not None and (plan.hot or plan.rebuild):
+        revalidated = store.revalidate()
+        if revalidated:
+            get_logger(stage="config").info(f"group config revalidated adjusted={len(revalidated)}")
 
     get_logger(stage="config").info(
         f"config reloaded hot={len(plan.hot)} restart={len(plan.restart)} "

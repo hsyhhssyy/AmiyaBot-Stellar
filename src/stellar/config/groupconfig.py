@@ -110,6 +110,10 @@ class GroupConfigStore:
         self._meta_lock = threading.Lock()
         self._group_locks: dict[str, threading.RLock] = {}
         self._items: dict[str, GroupOverride] = {}
+        # (version, overridden_base_dicts, unoverridden_ids, merged_behavior)
+        self._resolved_cache: dict[
+            str, tuple[int, dict[str, dict[str, Any]], dict[str, int], BehaviorConfig]
+        ] = {}
         self._error = ""
         self.reload()
 
@@ -160,6 +164,7 @@ class GroupConfigStore:
                     )
         with self._meta_lock:
             self._items = items
+            self._resolved_cache.clear()
             self._error = error
 
     def _allowed_fields(self, section: str) -> frozenset[str]:
@@ -260,22 +265,39 @@ class GroupConfigStore:
         return copy.deepcopy(entry.self_tune) if entry is not None and entry.self_tune else {}
 
     def resolve(self, group_id: str) -> BehaviorConfig:
-        """该群生效的完整 ``BehaviorConfig`` 快照；无覆盖直接返回全局对象本身。"""
-        entry = self._get(group_id)
-        if entry is None or not any(entry.sections.values()):
-            return self._default
-        return self._build_merged_behavior(entry.sections)
+        """该群生效的完整 ``BehaviorConfig`` 快照（带版本与全局引用一致性缓存）。"""
+        key = str(group_id or "").strip()
+        with self._meta_lock:
+            entry = self._items.get(key) if key else None
+            if entry is None or not any(entry.sections.values()):
+                return self._default
+            cached = self._resolved_cache.get(key)
+            if cached is not None:
+                c_ver, c_bases, c_refs, c_behavior = cached
+                if (
+                    c_ver == entry.version
+                    and all(getattr(self._default, sec).__dict__ == saved for sec, saved in c_bases.items())
+                    and all(id(getattr(self._default, sec)) == ref_id for sec, ref_id in c_refs.items())
+                ):
+                    return c_behavior
+
+            overridden_bases = {
+                sec: copy.deepcopy(getattr(self._default, sec).__dict__)
+                for sec, fields in entry.sections.items()
+                if fields and hasattr(self._default, sec)
+            }
+            unoverridden_refs = {
+                sec: id(getattr(self._default, sec))
+                for sec in overridable_sections()
+                if sec not in overridden_bases and hasattr(self._default, sec)
+            }
+            merged = self._build_merged_behavior(entry.sections)
+            self._resolved_cache[key] = (entry.version, overridden_bases, unoverridden_refs, merged)
+            return merged
 
     def section_for(self, group_id: str, section: str) -> BaseModel:
         """该群某一段的生效配置对象；未覆盖该段时返回全局段对象本身。"""
-        base = getattr(self._default, section)
-        entry = self._get(group_id)
-        if entry is None:
-            return base
-        fields = entry.sections.get(section)
-        if not fields:
-            return base
-        return base.model_copy(update=fields)
+        return getattr(self.resolve(group_id), section)
 
     def ambient_for(self, group_id: str) -> AmbientConfig:
         return self.section_for(group_id, "ambient")  # type: ignore[return-value]
@@ -397,6 +419,7 @@ class GroupConfigStore:
                 self._remove_file(target)
                 with self._meta_lock:
                     self._items.pop(target, None)
+                    self._resolved_cache.pop(target, None)
                 return GroupOverride(group=target)
 
             entry = GroupOverride(
@@ -409,6 +432,7 @@ class GroupConfigStore:
             self._write_file(entry)
             with self._meta_lock:
                 self._items[target] = entry
+                self._resolved_cache.pop(target, None)
             return entry
 
     def _validate_and_normalize(self, sections: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -491,7 +515,42 @@ class GroupConfigStore:
             self._remove_file(target)
             with self._meta_lock:
                 self._items.pop(target, None)
+                self._resolved_cache.pop(target, None)
             return existed
+
+    def revalidate(self) -> list[str]:
+        """全局热重载后重检全部群覆盖，清掉与新全局配置冲突或已失效的字段。"""
+        with self._meta_lock:
+            self._resolved_cache.clear()
+        changed: list[str] = []
+        for target in self.groups():
+            with self._lock_for(target):
+                current = self._get(target)
+                if current is None:
+                    continue
+                clean = self._sanitize_sections(current.sections)
+                if clean == current.sections:
+                    continue
+                changed.append(target)
+                tune = copy.deepcopy(current.self_tune) if clean and current.self_tune else {}
+                if not clean and not tune:
+                    self._remove_file(target)
+                    with self._meta_lock:
+                        self._items.pop(target, None)
+                        self._resolved_cache.pop(target, None)
+                    continue
+                updated = GroupOverride(
+                    group=target,
+                    sections=clean,
+                    version=current.version + 1,
+                    updated_at=time.time(),
+                    self_tune=tune,
+                )
+                self._write_file(updated)
+                with self._meta_lock:
+                    self._items[target] = updated
+                    self._resolved_cache.pop(target, None)
+        return changed
 
     def clear_self_tune(self, group_id: str) -> bool:
         """仅撤销自动调节托管的字段与自调节状态，保留管理员手改的其它覆盖。"""

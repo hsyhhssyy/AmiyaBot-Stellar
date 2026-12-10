@@ -555,3 +555,33 @@ async def test_sticker_learning_enable_rebuilds_client(monkeypatch) -> None:
     assert marker in context.retired
     assert marker not in context.llms
 
+
+async def test_media_prefetch_hot_reloads_and_revalidates_group_config(tmp_path) -> None:
+    from stellar import app
+    from stellar.config import GroupConfigStore
+
+    current = _settings({"media": {"prefetch_images": True}})
+    plan = apply_hot(current, _settings({"media": {"prefetch_images": False}}))
+    assert current.behavior.media.prefetch_images is False
+    assert not plan.restart
+
+    settings = _settings({"tts": {"enabled": True, "provider": "deepseek", "api_key": "k"}})
+    context = _context(settings)
+    store = GroupConfigStore(tmp_path / "group-config", settings.behavior)
+    store.patch_group("g-tts", set_sections={"tts": {"voice_id": "stella"}})
+    context.group_config = store
+
+    fresh = _settings(
+        {
+            "tts": {
+                "enabled": True,
+                "provider": "amiya",
+                "base_url": "http://127.0.0.1:9880",
+                "ref_audio_path": "ref.wav",
+                "prompt_text": "你好",
+            }
+        }
+    )
+    await app.hot_reload(context, fresh)
+    assert "tts" not in store.override_sections("g-tts")
+

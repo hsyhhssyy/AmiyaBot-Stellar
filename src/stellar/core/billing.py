@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import queue
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -231,22 +232,73 @@ class BillingStore:
     def __init__(self, directory: str | Path = "data/billing") -> None:
         self.directory = Path(directory)
         self._lock = threading.Lock()
+        self._writer_lock = threading.Lock()
+        self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
+        self._writer: threading.Thread | None = None
+        self._closed = False
 
-    def append(self, record: dict[str, Any]) -> None:
+    def _ensure_writer(self) -> None:
+        if self._writer is None and not self._closed:
+            self._writer = threading.Thread(target=self._write_loop, name="stellar-billing", daemon=True)
+            self._writer.start()
+
+    def _write_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                day, line = item
+                self._write_line(day, line)
+            finally:
+                self._queue.task_done()
+
+    def _write_line(self, day: str, line: str) -> None:
         try:
-            line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
             with self._lock:
                 self.directory.mkdir(parents=True, exist_ok=True)
-                with (self.directory / f"{record['day']}.jsonl").open("ab+") as stream:
+                with (self.directory / f"{day}.jsonl").open("ab+") as stream:
                     if stream.seek(0, 2):
                         stream.seek(-1, 2)
                         if stream.read(1) != b"\n":
                             stream.write(b"\n")
                     stream.write(line.encode("utf-8"))
-        except (OSError, TypeError, ValueError):
+        except OSError:
             _LOG.exception("billing append failed")
 
+    def append(self, record: dict[str, Any]) -> None:
+        try:
+            day = str(record["day"])
+            line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        except (KeyError, TypeError, ValueError):
+            _LOG.exception("billing append failed")
+            return
+        with self._writer_lock:
+            if self._closed:
+                self._write_line(day, line)
+                return
+            self._ensure_writer()
+            self._queue.put((day, line))
+
+    def flush(self) -> None:
+        """等待后台队列中尚未落盘的账单条目写完。"""
+        self._queue.join()
+
+    def close(self) -> None:
+        """停止后台写线程并冲刷全部已入队账单。"""
+        with self._writer_lock:
+            if self._closed:
+                return
+            self._closed = True
+            writer = self._writer
+            self._writer = None
+            if writer is not None:
+                self._queue.put(None)
+        if writer is not None:
+            writer.join(timeout=2.0)
+
     def rows(self, start: str = "", end: str = "") -> Iterator[dict[str, Any]]:
+        self.flush()
         if start:
             start = date.fromisoformat(start).isoformat()
         if end:

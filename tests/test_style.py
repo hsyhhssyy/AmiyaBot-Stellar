@@ -731,3 +731,31 @@ async def test_learner_piggybacks_signal_eval_and_persists_no_raw_text(work_dir:
     # 原始群聊文本绝不能落盘到风格档案 JSON
     dumped = next(directory.glob("*.json")).read_text(encoding="utf-8")
     assert "_secret_text_" not in dumped
+
+
+def test_messages_seen_caches_misses_and_disk_loads(work_dir: Path, monkeypatch: Any) -> None:
+    """messages_seen 缓存磁盘探测与零档案结果，并在 observe / reset 后刷新。"""
+    directory = work_dir / "style-seen-cache"
+    store = StyleStore(directory)
+    learner = StyleLearner(_cfg(), llm=None, store=store, clock=FakeClock())
+    load_calls = 0
+    original_load = store.load
+
+    def tracked_load(group_id: str, blocked: Any):
+        nonlocal load_calls
+        load_calls += 1
+        return original_load(group_id, blocked)
+
+    monkeypatch.setattr(store, "load", tracked_load)
+
+    assert learner.messages_seen("g-miss") == 0
+    assert learner.messages_seen("g-miss") == 0
+    assert load_calls == 1
+
+    learner.observe(make_ctx("打个招呼", channel_id="g-miss"))
+    assert learner.messages_seen("g-miss") == 1
+    assert load_calls == 2  # observe -> _profile 加载时探过一次盘
+    learner.reset("g-miss")
+    assert learner.messages_seen("g-miss") == 0
+    assert learner.messages_seen("g-miss") == 0
+    assert load_calls == 3  # reset 后仅第一次 miss 读盘，第二次走缓存

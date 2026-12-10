@@ -290,3 +290,28 @@ async def test_describe_maps_llm_name_to_original() -> None:
 def test_slug_server_normalization(raw: str, expected: str) -> None:
     """``slug_server`` 把任意服务端名整形为可用前缀。"""
     assert slug_server(raw) == expected
+
+
+async def test_registry_build_lists_tools_concurrently() -> None:
+    """多个工具会话的 list_tools 并发执行，总耗时接近慢的那个而不是串联累加。"""
+    import asyncio
+    import time
+
+    started: list[str] = []
+
+    class _SlowSession:
+        def __init__(self, server: str) -> None:
+            self.server = server
+
+        async def list_tools(self):
+            started.append(self.server)
+            await asyncio.sleep(0.08)
+            return [make_tool(self.server, f"tool_{self.server}")]
+
+    t0 = time.monotonic()
+    registry = await ToolRegistry.build([_SlowSession("s1"), _SlowSession("s2"), _SlowSession("s3")], {})
+    elapsed = time.monotonic() - t0
+
+    assert set(started) == {"s1", "s2", "s3"}
+    assert len(registry.llm_tools()) == 3
+    assert elapsed < 0.22

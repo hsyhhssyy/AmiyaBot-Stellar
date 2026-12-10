@@ -124,6 +124,11 @@ _KB_READY_BLOCK = (
     "知识库可用。涉及游戏数据时请务必调用工具核实，不要凭记忆作答。"
 )
 
+_KB_JOIN_SKIPPED_BLOCK = (
+    "# 当前知识库状态\n"
+    "本轮为主动接话，不连接外部工具；只聊不需要查数据的内容，缺精确数据时直接回 `-`。"
+)
+
 # 知识库挂了但联网搜索还活着：必须说清哪条路断了，否则模型会拿网页内容硬答数值题。
 _KB_DEGRADED_BLOCK = (
     "# 当前知识库状态（知识库不可用，只有联网搜索）\n"
@@ -405,7 +410,9 @@ def _turn_blocks(
     # 而这两块每轮都在变，提前没有意义。代价是每轮多带两百来个 token。
     blocks.extend([_TRUTH_BLOCK, _FLOW_BLOCK])
 
-    if kb_ok:
+    if mode == "join" and not kb_ok:
+        blocks.append(_KB_JOIN_SKIPPED_BLOCK)
+    elif kb_ok:
         blocks.append(_KB_READY_BLOCK)
     elif web_ok:
         blocks.append(_KB_DEGRADED_BLOCK)

@@ -1611,3 +1611,27 @@ def test_group_config_multi_section_conflict_and_self_tune_reset(work_dir: Path)
         "ambient": {"observe_follow_style": True},
         "reply": {"max_chars": 500},
     }
+
+
+def test_read_parsed_caches_yaml_until_file_changes(work_dir: Path, monkeypatch) -> None:
+    path = _write(work_dir)
+    state = _state(path)
+    parse_calls = 0
+    original_parse = console._parse_raw
+
+    def counted_parse(text: str):
+        nonlocal parse_calls
+        parse_calls += 1
+        return original_parse(text)
+
+    monkeypatch.setattr(console, "_parse_raw", counted_parse)
+
+    first, _ = state._read_parsed()
+    second, _ = state._read_parsed()
+    assert first is second
+    assert parse_calls == 1
+
+    state.save({"ambient.cooldown_s": 333.0}, None, force=False)
+    third, _ = state._read_parsed()
+    assert parse_calls == 2
+    assert third["ambient"]["cooldown_s"] == 333.0
