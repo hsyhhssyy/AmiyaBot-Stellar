@@ -17,7 +17,12 @@ from typing import Any
 from stellar.agent import Agent
 from stellar.config import AmbientConfig, BotConfig
 from stellar.conversation.ambient import AmbientBuffer, AmbientEntry
-from stellar.conversation.payload import format_quoted, parse_quoted
+from stellar.conversation.payload import (
+    collapse_forward,
+    format_quoted,
+    parse_forward,
+    parse_quoted,
+)
 from stellar.conversation.reply import ListReplyChannel
 from stellar.conversation.trigger import TRIGGER_MENTION, build_context
 from stellar.core.contracts import ChatMessage, RequestContext
@@ -597,3 +602,92 @@ def test_pure_quote_gets_placeholder_text() -> None:
     assert ctx.text == QUOTED_SELF_TEXT
     assert ctx.quoted_text == "银灰精二要 4 个芯片"
     assert ctx.origin == TRIGGER_MENTION
+
+
+FORWARD_SAMPLE = """[群聊的聊天记录]
+=== 消息 1 ===
+[消息内容] byzc有批啊
+[发送者] 小红帽
+[附件1] 类型:图片 文件名:a.png 尺寸:1920x1080 大小:2.7MB URL:https://multimedia.nt.qq.com.cn/download?appid=1&fileid=x
+
+=== 消息 2 ===
+[消息内容] 现在白银之城才是最强的游戏
+[发送者] 阿米娅
+
+=== 消息 3 ===
+[附件1] 类型:视频 文件名:b.mp4 URL:https://multimedia.nt.qq.com.cn/download?appid=1&fileid=v
+"""
+
+
+def test_forward_record_is_split_into_entries() -> None:
+    """合并转发在正文里是序列化文本：要拆成「谁说了什么 + 图片」，不能原样铺在气泡里。"""
+    items = parse_forward(FORWARD_SAMPLE)
+
+    assert [item["name"] for item in items] == ["小红帽", "阿米娅"]
+    assert items[0]["text"] == "byzc有批啊"
+    assert items[0]["images"] == ["https://multimedia.nt.qq.com.cn/download?appid=1&fileid=x"]
+    assert items[1]["images"] == []  # 非图片附件不当图片
+
+
+def test_forward_record_requires_segment_mark() -> None:
+    assert parse_forward("普通消息，不是转发") == []
+    assert parse_forward("") == []
+
+
+def test_forward_record_is_capped() -> None:
+    body = "[群聊的聊天记录]\n" + "\n".join(
+        f"=== 消息 {index} ===\n[消息内容] {'长' * 700} 第{index}条\n[发送者] 用户{index}" for index in range(1, 26)
+    )
+    items = parse_forward(body)
+
+    assert len(items) == 20
+    assert len(items[0]["text"]) == 600
+
+
+SEGMENT = """[群聊的聊天记录]
+=== 消息 {index} ===
+[消息内容] {body}
+[发送者] {name}
+"""
+
+
+def _segment(index: int, body: str, name: str) -> str:
+    return SEGMENT.format(index=index, body=body, name=name)
+
+
+def test_forward_record_written_twice_is_merged() -> None:
+    """平台会把同一段记录连写两遍（预览 + 完整）：4 条不能显示成 8 条。"""
+    a = _segment(1, "byzc有批啊", "小红帽")
+    b = _segment(2, "现在白银之城才是最强的游戏", "邪恶帝尊")
+    once = parse_forward("[群聊的聊天记录]\n" + a + b)
+    twice = parse_forward("[群聊的聊天记录]\n" + a + b + a + b)
+    thrice = parse_forward("[群聊的聊天记录]\n" + a + b + a + b + a + b)
+
+    assert len(once) == 2
+    assert [item["text"] for item in twice] == [item["text"] for item in once]
+    assert [item["text"] for item in thrice] == [item["text"] for item in once]
+
+
+def test_single_message_repeated_is_kept() -> None:
+    """同一个人连发两条一样的（复读 / 手滑）是真实消息，不能当成重复删掉。"""
+    one = _segment(1, "复读", "甲")
+
+    items = parse_forward("[群聊的聊天记录]\n" + one + one)
+
+    assert len(items) == 2
+
+
+def test_collapse_forward_cleans_stored_entries() -> None:
+    """归档里已经存好的重复条目：迁移时用同一套规则合并。"""
+    stored = [
+        {"name": "小红帽", "text": "byzc有批啊", "images": ["https://a/1"]},
+        {"name": "阿米娅", "text": "现在白银之城", "images": []},
+        {"name": "小红帽", "text": "byzc有批啊", "images": ["https://a/2"]},
+        {"name": "阿米娅", "text": "现在白银之城", "images": []},
+    ]
+
+    assert collapse_forward(stored) == [
+        {"name": "小红帽", "text": "byzc有批啊", "images": ["https://a/1"]},
+        {"name": "阿米娅", "text": "现在白银之城", "images": []},
+    ]
+    assert collapse_forward(None) == []

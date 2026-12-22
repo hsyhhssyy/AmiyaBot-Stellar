@@ -12,12 +12,25 @@
   const S = window.Stellar;
 
   const PROVIDERS = [
-    { label: "DeepSeek", value: "deepseek" },
-    { label: "Gemini", value: "gemini" },
-    { label: "豆包", value: "doubao" },
     { label: "OpenAI", value: "openai" },
-    { label: "AstraFlow Gemini", value: "astraflow_gemini" },
+    { label: "Anthropic", value: "anthropic" },
+    { label: "Responses", value: "responses" },
+    { label: "Gemini", value: "gemini" },
   ];
+
+  const DEFAULT_BASE_URLS = {
+    openai: "https://api.openai.com/v1",
+    anthropic: "https://api.anthropic.com/v1",
+    responses: "https://api.openai.com/v1",
+    gemini: "https://generativelanguage.googleapis.com/v1beta",
+  };
+
+  function fieldVisible(field, llm) {
+    if (!field.show_if) return true;
+    const parts = String(field.show_if.path || "").split(".");
+    const key = parts[parts.length - 1];
+    return String(llm?.[key] || "") === String(field.show_if.value || "");
+  }
 
   function providerLabel(value) {
     const hit = PROVIDERS.find((item) => item.value === value);
@@ -66,7 +79,13 @@
         const dot = text.indexOf(".");
         return dot < 0 ? 0 : text.length - dot - 1;
       });
-      return { value, set, mono, options, number, precision };
+      const placeholder = computed(() => {
+        if (props.field.key === "base_url") {
+          return DEFAULT_BASE_URLS[props.llm.provider] || props.field.placeholder || "";
+        }
+        return props.field.placeholder || "";
+      });
+      return { value, set, mono, options, number, precision, placeholder };
     },
     template: `
       <n-form-item :label="field.label" :show-feedback="Boolean(field.help)" :feedback="field.help || undefined">
@@ -91,7 +110,7 @@
         <n-input
           v-else
           :value="value === null || value === undefined ? '' : String(value)"
-          :placeholder="field.placeholder || ''"
+          :placeholder="placeholder"
           :style="mono"
           spellcheck="false"
           autocomplete="off"
@@ -102,7 +121,7 @@
   };
 
   const BLANK_LLM = {
-    provider: "deepseek",
+    provider: "openai",
     model: "",
     base_url: "",
     vision_model: "",
@@ -547,7 +566,7 @@
         view, loading, error, saving, testResults,
         models, presets, bindings, activeId, activeName, roleLabels, fields, base,
         testBase,
-        modelName, presetName, roleLabel, presetGroups, modelOptions, providerLabel,
+        modelName, presetName, roleLabel, presetGroups, modelOptions, providerLabel, fieldVisible,
         modelModal, presetModal, editingMask, editingTitle,
         openBase,
         openNewModel, openModel, saveModel, testDraft, testSaved, removeModel,
@@ -571,7 +590,7 @@
           </template>
           <div class="profile-grid">
             <div><span class="muted">模型</span><div class="mono">{{ base.model || '—' }}</div></div>
-            <div><span class="muted">提供商</span><div>{{ providerLabel(base.provider) }}</div></div>
+            <div><span class="muted">协议</span><div>{{ providerLabel(base.provider) }}</div></div>
             <div><span class="muted">端点</span><div class="mono truncate" :title="base.base_url">{{ base.base_url || '官方端点' }}</div></div>
             <div>
               <span class="muted">密钥</span>
@@ -601,7 +620,7 @@
               <template #header>
                 <div class="row">
                   <span style="font-weight: 620">{{ item.name || item.id }}</span>
-                  <n-tag v-if="item.cache" size="tiny" type="info" :bordered="false">显式缓存</n-tag>
+                  <n-tag v-if="item.provider === 'gemini' && item.cache" size="tiny" type="info" :bordered="false">显式缓存</n-tag>
                 </div>
               </template>
               <template #header-extra>
@@ -609,7 +628,7 @@
               </template>
               <div class="profile-grid">
                 <div><span class="muted">模型</span><div class="mono">{{ item.model || '—' }}</div></div>
-                <div><span class="muted">提供商</span><div>{{ providerLabel(item.provider) }}</div></div>
+                <div><span class="muted">协议</span><div>{{ providerLabel(item.provider) }}</div></div>
                 <div><span class="muted">端点</span><div class="mono truncate" :title="item.base_url">{{ item.base_url || '官方端点' }}</div></div>
                 <div>
                   <span class="muted">密钥</span>
@@ -687,11 +706,11 @@
         >
           <n-form label-placement="top">
             <n-form-item v-if="!modelModal.isBase" label="名称">
-              <n-input v-model:value="modelModal.name" placeholder="例如：AstraFlow / 便宜模型" maxlength="40" />
+              <n-input v-model:value="modelModal.name" placeholder="例如：主力模型 / 便宜模型" maxlength="40" />
             </n-form-item>
             <div class="field-grid">
               <st-profile-field
-                v-for="field in fields.filter((item) => !item.key.startsWith('billing_'))"
+                v-for="field in fields.filter((item) => !item.key.startsWith('billing_') && fieldVisible(item, modelModal.llm))"
                 :key="field.key"
                 :field="field"
                 :llm="modelModal.llm"

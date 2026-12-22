@@ -3,7 +3,15 @@ from decimal import Decimal
 
 import pytest
 
-from stellar.core.billing import BILLING_TZ, BillingMeter, BillingStore, billing_scope, model_price, session_scope
+from stellar.core.billing import (
+    BILLING_TZ,
+    BillingMeter,
+    BillingStore,
+    billing_scope,
+    json_usage,
+    model_price,
+    session_scope,
+)
 from stellar.integrations.billing import BillingToolSession
 
 
@@ -44,9 +52,51 @@ def test_deepseek_pricing():
     offpeak = datetime(2026, 12, 3, 12, tzinfo=BILLING_TZ).timestamp()
     holiday = datetime(2027, 1, 1, 10, tzinfo=BILLING_TZ).timestamp()
     for timestamp, expected in ((peak, "8"), (offpeak, "4"), (holiday, "4")):
-        price = model_price("deepseek", "https://api.deepseek.com", "deepseek-flash", {}, timestamp)
+        price = model_price("openai", "https://api.deepseek.com/v1", "deepseek-flash", {}, timestamp)
         assert price["output"] == expected
     assert model_price("openai", "https://example.com", "deepseek-flash", {}, peak)["output"] == "0"
+
+
+def test_json_usage_for_anthropic_and_responses() -> None:
+    anth = json_usage(
+        {
+            "usage": {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 20,
+                "output_tokens": 15,
+            }
+        },
+        protocol="anthropic",
+    )
+    assert anth == {
+        "prompt_tokens": 70,
+        "cache_hit_tokens": 40,
+        "cache_miss_tokens": 30,
+        "completion_tokens": 15,
+        "total_tokens": 85,
+    }
+
+    resp = json_usage(
+        {
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "total_tokens": 150,
+                "input_tokens_details": {"cached_tokens": 25},
+                "output_tokens_details": {"reasoning_tokens": 10},
+            }
+        },
+        protocol="responses",
+    )
+    assert resp == {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "cache_hit_tokens": 25,
+        "cache_miss_tokens": 75,
+        "reasoning_tokens": 10,
+    }
 
 
 @pytest.mark.asyncio

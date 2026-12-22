@@ -48,6 +48,36 @@ def extract_voice(data: Any) -> tuple[str, str]:
     return url, asr
 
 
+_QUOTED_MAX_VIDEOS = 2
+
+
+def extract_video_urls(data: Any) -> list[str]:
+    """从框架消息里取出直发视频 URL（读 ``data.video`` 与顶层 ``attachments``），最多 2 条。"""
+    urls: list[str] = []
+
+    def add(raw_url: Any) -> None:
+        url = str(raw_url or "").strip()
+        if url and url not in urls and len(urls) < _QUOTED_MAX_VIDEOS:
+            urls.append(url)
+
+    raw = getattr(data, "video", None)
+    if isinstance(raw, str):
+        add(raw)
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            add(item if isinstance(item, str) else getattr(item, "url", ""))
+
+    payload = data if isinstance(data, dict) else getattr(data, "message", None)
+    if isinstance(payload, dict):
+        for attachment in payload.get("attachments") or []:
+            if not isinstance(attachment, dict):
+                continue
+            if str(attachment.get("content_type") or "").lower().startswith("video"):
+                add(attachment.get("url"))
+
+    return urls
+
+
 def extract_image_urls(data: Any) -> list[str]:
     """从框架消息里取出图片 URL（只取字符串，不下载）。
 
@@ -125,24 +155,88 @@ def _iter_msg_elements(elements: Any, depth: int = 0) -> Iterator[dict]:
             yield from _iter_msg_elements(item["msg_elements"], depth + 1)
 
 
-def _ark_text(ark: Any) -> str:
-    """卡片消息（``ark_data``）的可读文本：优先 ``prompt``，其次标题/描述。
+def _first_text(*values: Any) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
 
-    引用一张分享卡片时，正文只有「看看这个」，卡片里的标题才是信息本体。
+
+def _ark_source_and_title(ark: dict[str, Any]) -> tuple[str, str]:
+    """从 ``ark_data``（或小程序 ``meta`` JSON）提取来源与标题。"""
+    fields = ark.get("fields") if isinstance(ark.get("fields"), dict) else {}
+    meta = ark.get("meta") if isinstance(ark.get("meta"), dict) else {}
+    detail = meta.get("detail_1") if isinstance(meta.get("detail_1"), dict) else {}
+    news = meta.get("news") if isinstance(meta.get("news"), dict) else {}
+
+    source = _first_text(
+        ark.get("source"),
+        fields.get("source"),
+        fields.get("app"),
+        detail.get("title"),
+        news.get("tag"),
+    )
+    title = _first_text(
+        fields.get("title"),
+        fields.get("desc"),
+        detail.get("desc"),
+        news.get("title"),
+        ark.get("title"),
+    )
+    return source, title
+
+
+def _ark_text(ark: Any) -> str:
+    """卡片消息（``ark_data``）的可读文本。
+
+    同时带来源和标题时拼成 ``[卡片·来源：...] ...``，供工具定位视频或内容来源；
+    只有标题或提示时保持既有优先级（``prompt`` 优先，其次标题/描述）。
     """
     if not isinstance(ark, dict):
         return ""
 
+    source, title = _ark_source_and_title(ark)
+    if source and title:
+        return f"[卡片·来源：{source}] {title}"
+
     prompt = str(ark.get("prompt") or "").strip()
     if prompt:
         return prompt
+    if title:
+        return title
+    if source:
+        return f"[卡片·来源：{source}]"
+    return ""
 
-    fields = ark.get("fields")
-    if isinstance(fields, dict):
-        for key in ("title", "desc"):
-            value = str(fields.get(key) or "").strip()
-            if value:
-                return value
+
+_CARD_NOISE_PREFIXES = ("preview:", "preview：", "source_logo:", "source_logo：")
+
+
+def compact_card_text(text: str) -> str:
+    """裁掉框架展开 ``[卡片消息]`` 里的冗长封面图/图标 URL，避免挤掉 ``source`` / ``title``。"""
+    if "[卡片消息]" not in text:
+        return text
+    kept = [
+        line
+        for line in text.splitlines()
+        if not line.strip().lower().startswith(_CARD_NOISE_PREFIXES)
+    ]
+    return "\n".join(kept).strip()
+
+
+def extract_card_text(data: Any) -> str:
+    """从消息体顶层提取独立卡片（``ark_data`` / ``ark``）的可读文本。"""
+    payload = data if isinstance(data, dict) else getattr(data, "message", None)
+    if isinstance(payload, dict):
+        for key in ("ark_data", "ark"):
+            text = _ark_text(payload.get(key))
+            if text:
+                return text
+    for key in ("ark_data", "ark"):
+        text = _ark_text(getattr(data, key, None))
+        if text:
+            return text
     return ""
 
 
@@ -155,6 +249,104 @@ def _is_record_element(item: dict[str, Any]) -> bool:
     if item.get("message_type") == 102:
         return True
     return _RECORD_MARK in str(item.get("content") or "")
+
+
+# 合并转发（「群聊的聊天记录」）的解析上限：卡片只给人看最近的一段，
+# 一条记录几十条消息时，全存下来会把聊天归档撑成几十倍
+_FORWARD_LIMIT = 20
+_FORWARD_TEXT_LIMIT = 600
+_FORWARD_IMAGES = 4
+_ATTACHMENT_TYPE = re.compile(r"类型:\s*([^\s]+)")
+_ATTACHMENT_URL = re.compile(r"URL:\s*(\S+)")
+
+
+def _same_forward(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """两条转发条目是不是同一条消息。
+
+    只比发信人、正文与图片**张数**：平台把同一段记录序列化两遍时，图片的签名
+    ``rkey`` 会重新生成，URL 不同但内容相同，按 URL 比会漏判成「两条不同消息」。
+    """
+    return (
+        str(left.get("name") or "") == str(right.get("name") or "")
+        and str(left.get("text") or "") == str(right.get("text") or "")
+        and len(left.get("images") or []) == len(right.get("images") or [])
+    )
+
+
+def _collapse_repeated_forward(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去掉平台重复序列化的整段记录。
+
+    实测平台会把同一段聊天记录在正文里连写两遍（前一半是预览、后一半是完整内容），
+    于是 4 条消息变成 8 条。只处理「整段恰好重复 k 次」这一种形态，且要求每份至少
+    两条：单条消息连发两次（复读、手滑）是真实存在的，不能当成重复删掉。
+    """
+    total = len(entries)
+    for size in range(2, total // 2 + 1):
+        if total % size:
+            continue
+        if all(_same_forward(entries[index], entries[index % size]) for index in range(total)):
+            return entries[:size]
+    return entries
+
+
+def collapse_forward(items: Any) -> list[dict[str, Any]]:
+    """已经拆好的条目去重：给归档迁移用（旧记录里存的是重复两份）。"""
+    if not isinstance(items, list):
+        return []
+    return _collapse_repeated_forward([item for item in items if isinstance(item, dict)])
+
+
+def parse_forward(text: str) -> list[dict[str, Any]]:
+    """把合并转发的正文拆成 ``[{name, text, images}]``；不是聊天记录时返回空表。
+
+    平台把「群聊的聊天记录」序列化进**正文**（不是引用块），形如::
+
+        [群聊的聊天记录]
+        === 消息 1 ===
+        [消息内容] byzc有批啊
+        [发送者] 小红帽
+        [附件1] 类型:图片 文件名:… URL:https://…
+
+    直接当普通文字显示就是一大坨方括号；这里只拆出「谁说了什么、有没有图」，
+    卡片和弹窗都按这份结构渲染。
+
+    平台有时把同一段记录连写两遍（4 条变 8 条），这里会先合并重复的一份。
+    """
+    raw = str(text or "")
+    if _RECORD_MARK not in raw:
+        return []
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(_RECORD_MARK):
+            if current is not None:
+                entries.append(current)
+            current = {"name": "", "text": "", "images": []}
+            continue
+        if current is None:
+            continue
+        if stripped.startswith("[消息内容]"):
+            body = stripped[len("[消息内容]") :].strip()
+            current["text"] = f"{current['text']}\n{body}" if current["text"] else body
+        elif stripped.startswith("[发送者]"):
+            current["name"] = stripped[len("[发送者]") :].strip()
+        elif stripped.startswith("[附件"):
+            kind = _ATTACHMENT_TYPE.search(stripped)
+            url = _ATTACHMENT_URL.search(stripped)
+            if url and (kind is None or kind.group(1) == "图片") and len(current["images"]) < _FORWARD_IMAGES:
+                current["images"].append(url.group(1))
+    if current is not None:
+        entries.append(current)
+
+    out: list[dict[str, Any]] = []
+    for item in _collapse_repeated_forward(entries)[:_FORWARD_LIMIT]:
+        name = str(item["name"] or "")[:64]
+        body = str(item["text"] or "")[:_FORWARD_TEXT_LIMIT]
+        if not name and not body and not item["images"]:
+            continue
+        out.append({"name": name, "text": body, "images": list(item["images"])})
+    return out
 
 
 def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
@@ -186,11 +378,13 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
     if not elements:
         return "", [], "", ""
 
-    own_text = str(payload.get("content") or "").strip()
+    own_text = compact_card_text(str(payload.get("content") or "").strip())
     own_images = set(extract_image_urls(data))
+    own_videos = set(extract_video_urls(data))
 
     texts: list[str] = []
     images: list[str] = []
+    videos: list[str] = []
     sender = ""
     kind = "message"
 
@@ -198,18 +392,23 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
         if _is_record_element(item):
             kind = "record"
 
-        body = str(item.get("content") or "").strip()
+        body = compact_card_text(str(item.get("content") or "").strip())
         if body and body != own_text and body not in texts:
             texts.append(body)
 
         for attachment in item.get("attachments") or []:
             if not isinstance(attachment, dict):
                 continue
-            if not str(attachment.get("content_type") or "").startswith("image"):
-                continue
+            ctype = str(attachment.get("content_type") or "").lower()
             url = str(attachment.get("url") or "").strip()
-            if url and url not in own_images and url not in images:
-                images.append(url)
+            if not url:
+                continue
+            if ctype.startswith("image"):
+                if url not in own_images and url not in images:
+                    images.append(url)
+            elif ctype.startswith("video"):
+                if url not in own_videos and url not in videos and len(videos) < _QUOTED_MAX_VIDEOS:
+                    videos.append(url)
 
         if not texts:
             ark = _ark_text(item.get("ark_data"))
@@ -224,12 +423,23 @@ def parse_quoted(data: Any) -> tuple[str, list[str], str, str]:
     if kind == "record":
         sender = ""
 
-    text = "\n".join(texts).strip()
+    body_text = "\n".join(texts).strip()
+    video_lines = [f"[视频附件] {url}" for url in videos if url not in body_text]
     limit = _QUOTED_RECORD_MAX_CHARS if kind == "record" else _QUOTED_MAX_CHARS
-    if len(text) > limit:
-        # 明说「已截断」：只加一个省略号，模型会以为自己看到了完整对话，
-        # 然后基于残缺上下文下结论——这比看不到更糟。
-        text = text[:limit].rstrip() + "…（引用内容过长，已截断）"
+
+    if not video_lines:
+        text = body_text
+        if len(text) > limit:
+            # 明说「已截断」：只加一个省略号，模型会以为自己看到了完整对话，
+            # 然后基于残缺上下文下结论——这比看不到更糟。
+            text = text[:limit].rstrip() + "…（引用内容过长，已截断）"
+    else:
+        video_block = "\n".join(video_lines)
+        if body_text:
+            room = max(0, limit - len(video_block) - 16)
+            if len(body_text) > room:
+                body_text = (body_text[:room].rstrip() + "…（部分文字已截断）") if room > 0 else ""
+        text = f"{body_text}\n{video_block}".strip() if body_text else video_block
 
     return text, images[:_QUOTED_MAX_IMAGES], sender, kind
 
@@ -279,10 +489,15 @@ def format_quoted(ctx: RequestContext) -> str:
 
 
 __all__ = [
+    "collapse_forward",
+    "compact_card_text",
+    "extract_card_text",
     "extract_faces",
     "extract_image_urls",
+    "extract_video_urls",
     "extract_voice",
     "format_quoted",
+    "parse_forward",
     "parse_quoted",
     "quote_shape",
 ]

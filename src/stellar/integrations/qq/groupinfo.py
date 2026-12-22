@@ -93,10 +93,15 @@ class GroupInfoCache:
         self._member_ttl = max(1.0, float(membership_ttl_s))
         self._api: Any = None
         self._items: dict[str, _Entry] = {}
+        # 成员昵称：控制台把 @ 的 openid 还原成名字；键是 (群, 成员)
+        self._members_info: dict[tuple[str, str], _Entry] = {}
         self._details: dict[str, _Detail] = {}
         self._members: dict[str, _Member] = {}
         self._unavailable_until = 0.0
         self._unavailable_reason = ""
+        # 成员接口是另一个白名单：它被拒不能连带把群名也关掉 30 分钟
+        self._member_unavailable_until = 0.0
+        self._member_unavailable_reason = ""
         self._semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
     def bind(self, api: Any) -> None:
@@ -108,6 +113,15 @@ class GroupInfoCache:
         """当前是否有全局性失败（11253 / API 未绑定）。空串表示可用。"""
         return self._unavailable_reason if time.monotonic() < self._unavailable_until else ""
 
+    @property
+    def member_error(self) -> str:
+        """成员接口自己的熔断状态（与群名分开，一个没权限不该拖垮另一个）。"""
+        return (
+            self._member_unavailable_reason
+            if time.monotonic() < self._member_unavailable_until
+            else ""
+        )
+
     def cached(self, group_id: str) -> str | None:
         """只读缓存；未命中、已过期或上次失败都返回 ``None``。"""
         entry = self._items.get(group_id)
@@ -116,6 +130,19 @@ class GroupInfoCache:
         if time.monotonic() - entry.fetched_at >= self._ttl:
             return None
         return entry.name
+
+    def reason(self, group_id: str) -> str:
+        """最近一次失败的原因（只在失败缓存有效期内）；成功或没请求过返回空串。
+
+        控制台拿它当 tooltip：同一个「群 + 短标识」，是没白名单、超时，还是群已注销，
+        原因不同，处理方式也不同。
+        """
+        entry = self._items.get(group_id)
+        if entry is None or not entry.error:
+            return ""
+        if time.monotonic() - entry.fetched_at >= self._fail_ttl:
+            return ""
+        return entry.error
 
     async def get(self, group_id: str) -> str:
         """取群名；任何失败都返回空串（调用方显示短标识兜底）。"""
@@ -161,6 +188,58 @@ class GroupInfoCache:
                 names[group_id] = result
         return names
 
+    async def member(self, group_id: str, member_id: str) -> tuple[str, str]:
+        """群成员昵称；取不到返回空串（调用方显示短标识兜底）。
+
+        与群名同一套缓存策略：成功 6 小时、失败 5 分钟、11253 共用熔断。
+        群消息里 @ 人只带 member_openid，不还原的话控制台只能显示一串十六进制。
+        """
+        group = (group_id or "").strip()
+        member = (member_id or "").strip()
+        if not group or not member:
+            return "", "缺少群或成员标识"
+        key = (group, member)
+        cached = self._members_info.get(key)
+        if cached is not None:
+            ttl = self._fail_ttl if cached.error else self._ttl
+            if time.monotonic() - cached.fetched_at < ttl:
+                return cached.name, cached.error
+        if self.member_error:
+            return "", self.member_error
+        if self._api is None:
+            return "", "机器人 API 尚未就绪"
+
+        async with self._semaphore:
+            cached = self._members_info.get(key)
+            if cached is not None:
+                ttl = self._fail_ttl if cached.error else self._ttl
+                if time.monotonic() - cached.fetched_at < ttl:
+                    return cached.name, cached.error
+            if self.member_error:
+                return "", self.member_error
+            name, error = await self._fetch_member(group, member)
+            self._members_info[key] = _Entry(name=name, error=error, fetched_at=time.monotonic())
+            return name, error
+
+    async def members_many(self, group_id: str, member_ids: Sequence[str]) -> dict[str, str]:
+        """批量取成员昵称，只返回成功的项（失败的等调用方用短标识兜底）。"""
+        unique: list[str] = []
+        for raw in member_ids:
+            text = str(raw or "").strip()
+            if text and text not in unique:
+                unique.append(text)
+        if not unique:
+            return {}
+        results = await asyncio.gather(
+            *(self.member(group_id, member_id) for member_id in unique),
+            return_exceptions=True,
+        )
+        names: dict[str, str] = {}
+        for member_id, result in zip(unique, results, strict=True):
+            if isinstance(result, tuple) and result[0]:
+                names[member_id] = result[0]
+        return names
+
     async def detail(self, group_id: str) -> tuple[dict[str, Any], str]:
         """群档案：基本信息 + 机器人入群状态；返回 ``(数据, 错误)``。
 
@@ -201,7 +280,7 @@ class GroupInfoCache:
         ttl = self._fail_ttl if entry.error else self._ttl
         return time.monotonic() - entry.fetched_at >= ttl
 
-    async def _payload(self, call: Any) -> tuple[dict[str, Any] | None, str]:
+    async def _payload(self, call: Any, *, member: bool = False) -> tuple[dict[str, Any] | None, str]:
         """发一次请求并拆出 ``(数据, 错误)``；平台错误码在这里统一翻译。"""
         try:
             raw = await asyncio.wait_for(call(), timeout=_REQUEST_TIMEOUT_S)
@@ -221,8 +300,14 @@ class GroupInfoCache:
             message = str(data.get("message") or data.get("msg") or "").strip()
             reason = f"{code} {message}".strip()
             if str(code) == "11253":
-                self._unavailable_until = time.monotonic() + self._permission_ttl
-                self._unavailable_reason = "11253 应用无接口访问权限（群信息接口需要白名单）"
+                reason = "11253 应用无接口访问权限（"
+                reason += "群成员接口需要白名单）" if member else "群信息接口需要白名单）"
+                if member:
+                    self._member_unavailable_until = time.monotonic() + self._permission_ttl
+                    self._member_unavailable_reason = reason
+                else:
+                    self._unavailable_until = time.monotonic() + self._permission_ttl
+                    self._unavailable_reason = reason
             return None, reason
         return data, ""
 
@@ -235,6 +320,20 @@ class GroupInfoCache:
         if not name:
             return "", "empty_group_name"
         return name, ""
+
+    async def _fetch_member(self, group_id: str, member_id: str) -> tuple[str, str]:
+        """请求一次成员信息；不同适配器字段名不同，按常见三种取第一个非空的。"""
+        call = getattr(self._api, "get_group_member", None)
+        if call is None:
+            return "", "适配器不支持群成员接口"
+        data, error = await self._payload(lambda: call(group_id, member_id), member=True)
+        if data is None:
+            return "", error
+        for key in ("nickname", "username", "name", "member_name"):
+            name = str(data.get(key) or "").strip()
+            if name:
+                return name, ""
+        return "", "empty_nickname"
 
     async def _fetch_detail(self, group_id: str) -> tuple[dict[str, Any], str]:
         """并发取群信息与机器人群内状态；任一失败只降级该块。"""
@@ -378,7 +477,12 @@ class GroupNameDirectory:
         return self._cache.error
 
     def resolve(self, group_ids: Sequence[str]) -> tuple[dict[str, str], str]:
-        """返回 ``(群名映射, 全局错误)``；失败时映射为空，调用方用短标识兜底。"""
+        """返回 ``(群名映射, 错误)``；拿不到名字的群由调用方用短标识兜底。
+
+        批量等待有总时限（控制台的 HTTP 请求不能跟着网络一起拖）。**超时不全丢**：
+        并发解析时前面几个群通常已经写进缓存，这里把它们带回去，界面上少几个短标识，
+        剩下那些等下一条消息或下一次刷新再补。
+        """
         ids = [str(item or "").strip() for item in group_ids]
         ids = [item for item in ids if item]
         if not ids:
@@ -399,11 +503,55 @@ class GroupNameDirectory:
         try:
             future = asyncio.run_coroutine_threadsafe(self._cache.resolve_many(ids), loop)
             names = future.result(timeout=self._timeout)
+        except TimeoutError:
+            if future is not None:
+                future.cancel()
+            return self._cached_names(ids), self._cache.error or "群名称解析超时（先显示已取到的）"
         except Exception as exc:  # 展示层失败一律降级
             if future is not None:
                 future.cancel()
-            return {}, self._cache.error or f"群名称解析失败（{type(exc).__name__}）"
+            return self._cached_names(ids), self._cache.error or f"群名称解析失败（{type(exc).__name__}）"
         return names, self._cache.error
+
+    def members(self, group_id: str, member_ids: Sequence[str]) -> tuple[dict[str, str], str]:
+        """控制台线程入口：批量取成员昵称，失败返回空表与原因。"""
+        target = str(group_id or "").strip()
+        ids = [str(item or "").strip() for item in member_ids]
+        ids = [item for item in ids if item]
+        if not target or not ids:
+            return {}, self._cache.member_error
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return {}, "成员昵称解析未就绪（控制台未连上机器人）"
+        future: asyncio.Future[dict[str, str]] | None = None
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._cache.members_many(target, ids), loop)
+            return future.result(timeout=self._timeout), self._cache.member_error
+        except Exception as exc:  # 展示层失败一律降级
+            if future is not None:
+                future.cancel()
+            return {}, self._cache.member_error or f"成员昵称解析失败（{type(exc).__name__}）"
+
+    def reasons(self, group_ids: Sequence[str]) -> dict[str, str]:
+        """这批群里已经失败过的那些群的原因（成功或没请求过的不进结果）。"""
+        out: dict[str, str] = {}
+        for raw in group_ids:
+            target = str(raw or "").strip()
+            if not target:
+                continue
+            reason = self._cache.reason(target)
+            if reason:
+                out[target] = reason
+        return out
+
+    def _cached_names(self, ids: Sequence[str]) -> dict[str, str]:
+        """把已经缓存到的名字捞回来（失败项 ``cached`` 返回 ``None``，不进结果）。"""
+        names: dict[str, str] = {}
+        for group_id in ids:
+            name = self._cache.cached(group_id)
+            if name:
+                names[group_id] = name
+        return names
 
     def detail(self, group_id: str) -> tuple[dict[str, Any], str]:
         """单个群的档案（名称、成员数、机器人入群状态）；失败返回 ``({}, 原因)``。"""
@@ -468,4 +616,52 @@ def _left_like(reason: str) -> bool:
     return any(word in text for word in _LEFT_WORDS)
 
 
-__all__ = ["GroupInfoCache", "GroupNameDirectory"]
+class AccountGroupDirectory:
+    """多账号群目录路由：按 ``account`` 选该账号的同步目录，缺省回落默认账号。
+
+    每个账号有独立的群名/群档案/在群状态缓存（API 凭据也不同），控制台请求带
+    账号参数时只查对应账号的目录；不带账号（老界面/单账号）沿用默认账号。
+    """
+
+    def __init__(self, directories: dict[str, Any], default: str = "") -> None:
+        self._directories = {str(key): value for key, value in directories.items() if value is not None}
+        self._default = default if default in self._directories else next(iter(self._directories), "")
+
+    @property
+    def error(self) -> str:
+        directory = self._directories.get(self._default)
+        return str(getattr(directory, "error", "") or "") if directory is not None else ""
+
+    def _dir(self, account: str = "") -> Any | None:
+        target = str(account or "").strip()
+        return self._directories.get(target) or self._directories.get(self._default)
+
+    def _call(self, name: str, account: str, *args: Any, default: Any) -> Any:
+        directory = self._dir(account)
+        if directory is None:
+            return default
+        fn = getattr(directory, name, None)
+        if not callable(fn):
+            return default
+        # 不同版本/测试替身的方法签名可能不带 account；只有本包装层知道账号路由
+        return fn(*args)
+
+    def resolve(self, group_ids: Sequence[str], *, account: str = "") -> tuple[dict[str, str], str]:
+        return self._call("resolve", account, group_ids, default=({}, "群名称解析未就绪（控制台未连上机器人）"))
+
+    def reasons(self, group_ids: Sequence[str], *, account: str = "") -> dict[str, str]:
+        return self._call("reasons", account, group_ids, default={})
+
+    def members(self, group_id: str, member_ids: Sequence[str], *, account: str = "") -> tuple[dict[str, str], str]:
+        return self._call(
+            "members", account, group_id, member_ids, default=({}, "成员昵称解析未就绪（控制台未连上机器人）")
+        )
+
+    def detail(self, group_id: str, *, account: str = "") -> tuple[dict[str, Any], str]:
+        return self._call("detail", account, group_id, default=({}, "群信息解析未就绪（控制台未连上机器人）"))
+
+    def membership(self, group_ids: Sequence[str], *, account: str = "") -> tuple[dict[str, bool], str]:
+        return self._call("membership", account, group_ids, default=({}, "在群状态解析未就绪（控制台未连上机器人）"))
+
+
+__all__ = ["AccountGroupDirectory", "GroupInfoCache", "GroupNameDirectory"]

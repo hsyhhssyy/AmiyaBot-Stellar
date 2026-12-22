@@ -22,7 +22,7 @@ import httpx2
 import openai
 from openai import AsyncOpenAI
 
-from stellar.config import LLMConfig, provider_profile
+from stellar.config import LLMConfig
 from stellar.core import wire
 from stellar.core.billing import BillingMeter, BillingStore
 from stellar.core.contracts import ChatMessage, EffortProfile, LLMResponse, ToolCall, ToolSpec
@@ -209,14 +209,11 @@ def build_chat_request(
 ) -> dict[str, Any]:
     """组装 ``/chat/completions`` 请求体（纯函数，便于离线测试）。
 
-    思考相关的四个入口：
+    思考相关的入口：
 
     - ``effort``：本次调用的档位（按场景覆盖，见 :class:`EffortProfile`）；
-    - ``cfg.thinking`` → ``extra_body.thinking = {"type": enabled|disabled}``
-      （DeepSeek / 豆包在 OpenAI SDK 里必须走 extra_body；``llm.provider`` 不认该字段
-      或显式 ``thinking_field: false`` 时不发）；
-    - ``cfg.reasoning_effort`` → 顶层 ``reasoning_effort``；
-    - ``cfg.extra_body`` → 原样合并，兜住其它网关的私有字段。
+    - ``cfg.reasoning_effort`` → 顶层 ``reasoning_effort``（若 ``thinking == "disabled"`` 则置空不发）；
+    - ``cfg.extra_body`` → 原样合并，兜住网关或厂商的私有字段（如 ``thinking``）。
 
     ``effort`` 不为 ``None`` 时**完全接管**这两项（哪怕它的字段是 ``None``，
     也按「本次不传」处理，不会回落到 cfg）。
@@ -226,11 +223,8 @@ def build_chat_request(
     """
     thinking = effort.thinking if effort is not None else cfg.thinking
     reasoning_effort = effort.reasoning_effort if effort is not None else cfg.reasoning_effort
-    profile = provider_profile(cfg.provider)
-    # 豆包只在 thinking=enabled 时才接受 reasoning_effort（不给会被判成 disabled 直接 400），
-    # 没配就替它补上，否则换厂商还要记一条厂商私有的组合规则。
-    if thinking is None and reasoning_effort and profile.needs_thinking:
-        thinking = "enabled"
+    if thinking == "disabled":
+        reasoning_effort = None
 
     request: dict[str, Any] = {
         "model": model,
@@ -253,11 +247,6 @@ def build_chat_request(
         request["stop"] = list(cfg.stop_sequences)[:4]
 
     extra_body: dict[str, Any] = dict(cfg.extra_body or {})
-    # thinking 是 DeepSeek / 豆包的私有字段：不认它的厂商会因为未知字段直接 400，
-    # 所以由 provider 画像决定发不发，调用级的 disabled 也不绕过。
-    if thinking and profile.thinking_field:
-        # 调用级覆盖优先于 extra_body 里的同名字段
-        extra_body["thinking"] = {"type": thinking}
     if extra_body:
         request["extra_body"] = extra_body
 

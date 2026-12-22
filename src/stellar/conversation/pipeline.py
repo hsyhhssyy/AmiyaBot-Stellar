@@ -202,6 +202,9 @@ class Pipeline(_PipelineAmbientMixin):
         ctx.session_key = key
         started = time.monotonic()
         rec = self.journal.begin(ctx, mode=MODE_ANSWER) if self.journal is not None else None
+        if rec is not None:
+            # 出站消息要带着记录 id 进聊天记录：控制台点机器人气泡时按它开详情
+            ctx.reply_record_id = str(rec.get("id") or "")
         try:
             await self._dispatch(ctx, key, rec)
         finally:

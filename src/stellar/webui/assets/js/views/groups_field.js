@@ -95,8 +95,12 @@
     },
     methods: {
       onLinesUpdate(raw) {
-        const lines = String(raw || "").split(/\r?\n/);
-        this.$emit("update:value", lines.map((line) => line.trim()).filter(Boolean));
+        // 切行放在方法里：写在模板字符串里的正则会被 \r\n 转义成真换行，模板编译直接报错
+        const lines = String(raw || "")
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        this.$emit("update:value", lines);
       },
       onJsonUpdate(raw) {
         this.jsonDraft = raw;

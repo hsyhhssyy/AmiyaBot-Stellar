@@ -410,6 +410,31 @@ async def test_pipeline_records_answer_trace(make_agent, make_pipeline) -> None:
 
 
 @pytest.mark.asyncio
+async def test_pipeline_tags_context_with_record_id(make_agent, make_pipeline) -> None:
+    """聊天记录里的机器人气泡按这个 id 打开抽屉详情；不写就等于气泡点不开。"""
+    journal = ReplyJournal(capacity=5)
+    pipeline = make_pipeline(_agent(make_agent), journal=journal)
+
+    ctx = make_ctx("银灰精二需要什么材料")
+    await pipeline.handle(ctx)
+
+    items, _ = journal.summaries()
+    assert items, "开着记录时这一轮应当留下一条"
+    assert ctx.reply_record_id == items[0]["id"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_leaves_record_id_empty_when_disabled(make_agent, make_pipeline) -> None:
+    """记录关掉时没有 id 可指：气泡不该显示成可点，点开只会是 404。"""
+    pipeline = make_pipeline(_agent(make_agent), journal=ReplyJournal(capacity=0))
+
+    ctx = make_ctx("银灰精二需要什么材料")
+    await pipeline.handle(ctx)
+
+    assert ctx.reply_record_id == ""
+
+
+@pytest.mark.asyncio
 async def test_pipeline_records_llm_call_details(make_agent, make_pipeline) -> None:
     """接口调用要留下模型、端点、请求次数、实际参数与返回预览。"""
     session = FakeToolSession("fake", [make_tool("fake", "search")])

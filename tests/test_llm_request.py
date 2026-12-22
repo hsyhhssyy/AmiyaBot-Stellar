@@ -40,28 +40,27 @@ def test_request_without_thinking_keeps_payload_minimal() -> None:
     assert request["messages"] == [{"role": "user", "content": "hi"}]
 
 
-def test_thinking_goes_through_extra_body() -> None:
-    """DeepSeek 的 thinking 参数在 OpenAI SDK 里只能走 extra_body。"""
+def test_reasoning_effort_is_top_level() -> None:
+    """OpenAI 协议把 reasoning_effort 放顶层，不擅自注入厂商私有的 extra_body.thinking。"""
     cfg = LLMConfig(thinking="enabled", reasoning_effort="high")
 
     request = build_chat_request("deepseek-flash", [ChatMessage(role="user", content="hi")], [TOOL], cfg)
 
-    assert request["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert "extra_body" not in request
     assert request["reasoning_effort"] == "high"
     assert request["tools"] and request["tool_choice"] == "auto"
 
 
-def test_extra_body_is_merged_and_config_wins() -> None:
-    """自定义字段原样透传；同名的 thinking 以配置里的为准。"""
+def test_extra_body_is_forwarded_verbatim() -> None:
+    """厂商私有字段（如 DeepSeek thinking）通过 extra_body 原样透传。"""
     cfg = LLMConfig(
-        thinking="disabled",
         extra_body={"enable_thinking": False, "thinking": {"type": "enabled"}},
     )
 
     request = build_chat_request("m", [ChatMessage(role="user", content="x")], [], cfg)
 
     assert request["extra_body"]["enable_thinking"] is False
-    assert request["extra_body"]["thinking"] == {"type": "disabled"}
+    assert request["extra_body"]["thinking"] == {"type": "enabled"}
 
 
 def test_thinking_values_are_normalised() -> None:

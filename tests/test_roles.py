@@ -50,7 +50,7 @@ profiles:
     - id: "p3"
       name: "贵的"
       llm:
-        provider: astraflow_gemini
+        provider: gemini
         model: "gemini-3.8-flash"
 """
 

@@ -18,6 +18,7 @@ from stellar.config import (
     LLM_ROLES,
     ROLE_CHAT,
     Blocklist,
+    BotAccount,
     GroupConfigStore,
     LLMConfig,
     Settings,
@@ -29,19 +30,24 @@ from stellar.config import (
     provider_profile,
 )
 from stellar.conversation.ambient import AmbientBuffer, AmbientStore, AmbientWatcher, ParticipationGate
+from stellar.conversation.chat_channel import AccountReplyChannel, ChatLogChannel
 from stellar.conversation.control import GroupControl
 from stellar.conversation.groupkb import GroupKnowledge
 from stellar.conversation.judge import LLMJudge
 from stellar.conversation.memory import SessionMemory, SessionStore
+from stellar.conversation.payload import collapse_forward, parse_forward
 from stellar.conversation.pipeline import ConcurrencyLimiter, Pipeline, SessionGate
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import ButtonTicketStore
+from stellar.core.accounts import AccountGroupMap
 from stellar.core.billing import BillingStore
-from stellar.core.contracts import WEB_TOOL_SERVER, ProbeReport
+from stellar.core.chatlog import ChatLog
+from stellar.core.contracts import VIDEO_TOOL_SERVER, WEB_TOOL_SERVER, ProbeReport, ToolCallContext, tool_context_now
 from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger, setup_logging
 from stellar.gateway import QQBotGateway
+from stellar.integrations.anthropic import AnthropicClient
 from stellar.integrations.billing import BillingToolSession
 from stellar.integrations.composite import CompositeToolProvider
 from stellar.integrations.gemini import GeminiClient
@@ -51,14 +57,17 @@ from stellar.integrations.llm import OpenAICompatibleClient
 from stellar.integrations.mcp import StreamableHTTPToolProvider, proxy_label
 from stellar.integrations.media import HttpImageFetcher, HttpImagePrefetcher
 from stellar.integrations.qq.channel import AmiyaBotReplyChannel
+from stellar.integrations.qq.groupinfo import AccountGroupDirectory
+from stellar.integrations.responses import ResponsesClient
 from stellar.integrations.sticker_render import PillowStickerRenderer
 from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS, tts_configured
+from stellar.integrations.video import VideoToolSession
 from stellar.integrations.websearch import WebToolSession
 from stellar.stickers import StickerService
 from stellar.webui import PageSource, start_console
 
-# 两条模型链路：OpenAI 兼容层（其余 provider）与 Gemini 原生协议（astraflow_gemini）
-ModelClient = OpenAICompatibleClient | GeminiClient
+# 四种协议客户端：OpenAI Chat / Anthropic Messages / OpenAI Responses / Gemini 原生
+ModelClient = OpenAICompatibleClient | AnthropicClient | ResponsesClient | GeminiClient
 
 
 @dataclass
@@ -92,10 +101,15 @@ class AppContext:
     gateway: QQBotGateway
     images: HttpImageFetcher
     prefetcher: HttpImagePrefetcher
+    # 多账号：每个账号一个网关与独立回复通道（gateway 保留为第一个账号兼容旧调用）
+    gateways: list[QQBotGateway] = field(default_factory=list)
+    channels: dict[str, AmiyaBotReplyChannel] = field(default_factory=dict)
+    account_map: AccountGroupMap | None = None
     # 热重载换下来的旧客户端：可能还有在飞请求，延迟到退出时统一释放
     retired: list[ModelClient] = field(default_factory=list)
     stickers: StickerService | None = None
     sticker_llm: ModelClient | None = None
+    video_llm: ModelClient | None = None
     billing: BillingStore | None = None
 
     async def aclose(self) -> None:
@@ -105,7 +119,8 @@ class AppContext:
         await self.style.aclose()
         # 群记忆也要收尾：在飞的归纳取消，档案补写一次（只写归纳结果）
         await self.groupkb.aclose()
-        await self.gateway.close()
+        for gateway in self.gateways or [self.gateway]:
+            await gateway.close()
         if self.stickers is not None:
             await self.stickers.aclose()
         await self.provider.aclose()
@@ -117,9 +132,13 @@ class AppContext:
             self.billing.close()
 
     async def serve(self) -> None:
-        """启动机器人长驻，退出时保证资源释放。"""
+        """启动机器人长驻（多账号并行启动），退出时保证资源释放。"""
+        gateways = self.gateways or [self.gateway]
         try:
-            await self.gateway.run()
+            if len(gateways) == 1:
+                await gateways[0].run()
+            else:
+                await asyncio.gather(*(gateway.run() for gateway in gateways))
         finally:
             await self.aclose()
 
@@ -135,13 +154,9 @@ def _pick_instructions(report: ProbeReport) -> str | None:
 
 
 def _build_llm(cfg: LLMConfig, billing: BillingStore | None = None) -> ModelClient:
-    """按一套模型参数建客户端（``base_url`` 留空时跟随 provider）。
-
-    ``astraflow_gemini`` 是 Gemini 原生协议，请求体结构完全不同，走另一个客户端；
-    其余 provider 都是 OpenAI 兼容层，换的只是端点与字段写法。
-    """
+    """按一套模型参数建客户端（``base_url`` 留空时跟随协议默认端点）。"""
     base_url = cfg.base_url or provider_profile(cfg.provider).base_url or ""
-    if cfg.provider == "astraflow_gemini":
+    if cfg.provider == "gemini":
         return GeminiClient(
             api_key=cfg.api_key,
             model=cfg.model,
@@ -151,6 +166,26 @@ def _build_llm(cfg: LLMConfig, billing: BillingStore | None = None) -> ModelClie
             proxy=cfg.effective_proxy,
             # 缓存记账要跨重启复用，关掉时传 None（不碰磁盘）
             cache_store=DEFAULT_CACHE_PATH if cfg.cache else None,
+            billing=billing,
+        )
+    if cfg.provider == "anthropic":
+        return AnthropicClient(
+            api_key=cfg.api_key,
+            model=cfg.model,
+            base_url=base_url,
+            cfg=cfg,
+            vision_model=cfg.vision_model,
+            proxy=cfg.effective_proxy,
+            billing=billing,
+        )
+    if cfg.provider == "responses":
+        return ResponsesClient(
+            api_key=cfg.api_key,
+            model=cfg.model,
+            base_url=base_url,
+            cfg=cfg,
+            vision_model=cfg.vision_model,
+            proxy=cfg.effective_proxy,
             billing=billing,
         )
     return OpenAICompatibleClient(
@@ -183,6 +218,18 @@ def _build_sticker_llm(settings: Settings, billing: BillingStore | None = None) 
         "timeout_s": cfg.learn_timeout_s,
     })
     return _build_llm(draft, billing=billing) if billing is not None else _build_llm(draft)
+
+
+def _build_video_llm(settings: Settings, billing: BillingStore | None = None) -> ModelClient | None:
+    """视频理解模型客户端：配了 ``video.profile`` 时建独立客户端，留空则返回 ``None``（沿用会话模型）。"""
+    profile_id = (settings.behavior.video.profile or "").strip()
+    if not profile_id:
+        return None
+    if settings.profile_of(profile_id) is None:
+        get_logger(stage="video").warning(f"video profile missing id={profile_id}, falling back to session model")
+        return None
+    cfg = settings.resolve_llm(profile_id)
+    return _build_llm(cfg, billing=billing) if billing is not None else _build_llm(cfg)
 
 
 def _build_tts(
@@ -228,18 +275,23 @@ def _build_tts(
     )
 
 
-def _server_timeouts(settings: Settings, *, web: bool) -> dict[str, float]:
-    """工具调用超时表：MCP 各服务端 + （开着搜索时）内置 web 工具。"""
+def _server_timeouts(settings: Settings, *, web: bool, video: bool = False) -> dict[str, float]:
+    """工具调用超时表：MCP 各服务端 + 内置 web / video 工具。"""
     timeouts = dict(settings.server_timeouts())
     if web:
         # 注册表超时 = Agent 外层 wait_for 的上限；比客户端自己的 deadline 多留 2s，
         # 让「客户端按预算收尾」先发生，而不是被 Agent 硬切后再报一个泛泛的超时。
         timeouts[WEB_TOOL_SERVER] = settings.behavior.web.timeout_s + 2.0
+    if video:
+        timeouts[VIDEO_TOOL_SERVER] = settings.behavior.video.timeout_s + 2.0
     return timeouts
 
 
 async def assemble(
-    settings: Settings, journal: ReplyJournal | None = None, billing: BillingStore | None = None,
+    settings: Settings,
+    journal: ReplyJournal | None = None,
+    billing: BillingStore | None = None,
+    chatlog: ChatLog | None = None,
 ) -> AppContext:
     """按依赖方向装配全部组件（probe 先于装配执行）。"""
     behavior = settings.behavior
@@ -303,11 +355,40 @@ async def assemble(
     if billing is not None:
         extras.append(BillingToolSession(billing, lambda: behavior.system.allow_expense_query))
     extras.append(GroupTuningToolSession(group_config))
-    provider = CompositeToolProvider(mcp_provider, extras)
 
     # 对话模型来自「生效组合」的 chat；默认模型（llm 段）不跟着变，它是所有链的最后一档。
     default_llm_cfg = settings.default_llm()
     llm = _build_llm(default_llm_cfg, billing=billing)
+    pool_holder: list[AgentPool | None] = [None]
+    video_llm = _build_video_llm(settings, billing=billing) if billing is not None else _build_video_llm(settings)
+    video_llm_holder: list[ModelClient | None] = [video_llm]
+
+    def _resolve_video_llm():
+        dedicated = video_llm_holder[0]
+        if dedicated is not None:
+            return dedicated
+        pool = pool_holder[0]
+        if pool is None:
+            return llm
+        ctx: ToolCallContext = tool_context_now()
+        return pool.resolve(ctx.channel, ctx.channel_id).agent.llm
+
+    video_session = VideoToolSession(
+        behavior.video,
+        _resolve_video_llm,
+        cfg_of=group_config.video_for,
+    )
+    extras.append(video_session)
+    if behavior.video.enabled:
+        profile_label = settings.profile_name(behavior.video.profile) if behavior.video.profile else "session"
+        log.info(
+            f"video tools on profile={profile_label} max_duration={behavior.video.max_duration_s}s "
+            f"inline_max={behavior.video.inline_max_bytes}B audio_max={behavior.video.audio_max_bytes}B "
+            f"timeout={behavior.video.timeout_s:g}s"
+        )
+    else:
+        log.info("video tools global off (ready for per-group override)")
+    provider = CompositeToolProvider(mcp_provider, extras)
     chat_profile = settings.profile_for_role(ROLE_CHAT)
     chat_cfg = settings.resolve_llm(chat_profile)
     # 只打开关不打地址：代理 URL 里常带 user:password
@@ -348,7 +429,7 @@ async def assemble(
     prompt = PromptBuilder(behavior, _pick_instructions(report), voice_ok=bool(tts_cfg.enabled and tts is not None))
     images = HttpImageFetcher(behavior.images)
     prefetcher = HttpImagePrefetcher(behavior.media)
-    server_timeouts = _server_timeouts(settings, web=web_session is not None)
+    server_timeouts = _server_timeouts(settings, web=web_session is not None, video=True)
     agent = Agent(
         llm=llm,
         provider=provider,
@@ -370,6 +451,8 @@ async def assemble(
     wanted = set(settings.profiles.presets_in_use())
     profile_agents: dict[str, Agent] = {}
     llm_clients: list[ModelClient] = [llm]
+    if video_llm is not None:
+        llm_clients.append(video_llm)
     profile_names: dict[str, str] = {"": settings.profile_name("")}
     for item in settings.profiles.items:
         if item.id not in wanted:
@@ -418,6 +501,7 @@ async def assemble(
         # 未绑定群用生效组合的对话模型；链尾仍是上面的顶层 llm
         active=settings.profile_for_role(ROLE_CHAT),
     )
+    pool_holder[0] = agent_pool
     if any(role_profiles.values()):
         log.info(
             "role models="
@@ -476,7 +560,45 @@ async def assemble(
     # 按钮票据：Pipeline 签发（回复里带了按钮），网关校验（按钮被点）。
     # 必须是同一个实例——两份表各记各的，过期判定就形同虚设。
     tickets = ButtonTicketStore(behavior.reply, cfg_of=group_config.reply_for)
-    channel = AmiyaBotReplyChannel(behavior.reply, settings.secrets.qq_appid)
+
+    def _bot_name(group_id: str) -> str:
+        """该群生效的机器人显示名：聊天记录里显示成发言人的名字。"""
+        return (group_config.ambient_for(group_id).names or behavior.ambient.names or [""])[0]
+
+    accounts = settings.secrets.accounts
+    if not accounts:
+        # 配置校验保证至少有一个账号；这里兜底只是让直接构造 Settings 的测试能跑
+        accounts = [
+            BotAccount(
+                id=settings.secrets.qq_appid or "default",
+                name=settings.secrets.qq_appid or "default",
+                qq_appid=settings.secrets.qq_appid,
+                qq_client_secret=settings.secrets.qq_client_secret,
+                qq_token=settings.secrets.qq_token,
+            )
+        ]
+    raw_channels: dict[str, AmiyaBotReplyChannel] = {}
+    recorded_channels: dict[str, ChatLogChannel] = {}
+    for account in accounts:
+        raw_channel = AmiyaBotReplyChannel(behavior.reply, account.qq_appid)
+        raw_channels[account.id] = raw_channel
+        # 所有出站消息都走通道（文本分片 / 图片 / 语音 / 表情四条出口），
+        # 外面套一层记录，聊天窗口才不用在每个发送分支各补一行。
+        recorded_channels[account.id] = ChatLogChannel(
+            raw_channel,
+            chatlog,
+            name_of=_bot_name,
+            account_id=account.id,
+            account_name=account.name,
+        )
+    primary_account_id = accounts[0].id
+    # AppContext.channel 保留为默认账号的原始通道（兼容旧调用：群目录等）
+    channel = raw_channels[primary_account_id]
+    pipeline_channel = (
+        recorded_channels[primary_account_id]
+        if len(recorded_channels) == 1
+        else AccountReplyChannel(recorded_channels, primary_account_id)  # type: ignore[arg-type]
+    )
     # 旁听链路：buffer 存「刚才大家在聊什么」，gate 判「这轮该不该开口」，
     # watcher 用 debounce 把判定压到每个话轮一次；observe_only 时只记 would_join。
     # buffer 必须先建：主链路（@ / 叫名字）的回复也要写进去，
@@ -506,7 +628,7 @@ async def assemble(
         agent=agent,
         memory=memory,
         gate=gate,
-        channel=channel,
+        channel=pipeline_channel,  # type: ignore[arg-type]
         reply_cfg=behavior.reply,
         bot_cfg=behavior.bot,
         queue_wait_s=behavior.concurrency.queue_wait_s,
@@ -568,18 +690,28 @@ async def assemble(
         )
     else:
         log.info("ambient disabled, only at-mention messages are handled")
-    gateway = QQBotGateway.build(
-        settings,
-        pipeline,
-        watcher,
-        tickets=tickets,
-        style=style,
-        groupkb=groupkb,
-        stickers=stickers,
-        ambient_cfg_of=group_config.ambient_for,
-        blocklist=blocklist,
-        group_cfg_of=group_config.resolve,
-    )
+    account_map = AccountGroupMap(group_config_root(behavior.ambient.dir).parent / "group-accounts.json")
+    gateways: list[QQBotGateway] = []
+    for account in accounts:
+        gateways.append(
+            QQBotGateway.build(
+                settings,
+                pipeline,
+                watcher,
+                tickets=tickets,
+                style=style,
+                groupkb=groupkb,
+                stickers=stickers,
+                ambient_cfg_of=group_config.ambient_for,
+                blocklist=blocklist,
+                group_cfg_of=group_config.resolve,
+                chatlog=chatlog,
+                account=account,
+                channel=raw_channels[account.id],
+                group_map=account_map,
+            )
+        )
+    gateway = gateways[0]
 
     return AppContext(
         settings=settings,
@@ -603,10 +735,14 @@ async def assemble(
         style=style,
         groupkb=groupkb,
         gateway=gateway,
+        gateways=gateways,
+        channels=raw_channels,
+        account_map=account_map,
         images=images,
         prefetcher=prefetcher,
         stickers=stickers,
         sticker_llm=sticker_llm,
+        video_llm=video_llm,
         billing=billing,
     )
 
@@ -669,6 +805,9 @@ async def hot_reload(context: AppContext, fresh: Settings) -> ReloadResult:
     if "web" in plan.rebuild:
         await _rebuild_web(context)
         rebuilt.append("web")
+    if {"llm", "profiles", "video"}.intersection(plan.rebuild):
+        await _rebuild_video(context)
+        rebuilt.append("video")
     if "logging.level" in plan.hot:
         setup_logging(behavior.logging.level, log_file=behavior.logging.file or None)
 
@@ -735,7 +874,11 @@ async def _rebuild_models(context: AppContext, *, force_default: bool) -> None:
     settings = context.settings
     behavior = settings.behavior
     default_cfg = settings.default_llm()
-    timeouts = _server_timeouts(settings, web=any(isinstance(item, WebToolSession) for item in context.provider.extras))
+    timeouts = _server_timeouts(
+        settings,
+        web=any(isinstance(item, WebToolSession) for item in context.provider.extras),
+        video=any(isinstance(item, VideoToolSession) for item in context.provider.extras),
+    )
 
     if force_default or context.agent.llm_cfg != default_cfg:
         _swap_client(context, context.agent, default_cfg)
@@ -842,9 +985,59 @@ async def _rebuild_web(context: AppContext) -> None:
         if item not in kept:
             await _close_if_possible(item)
 
-    timeouts = _server_timeouts(context.settings, web=session is not None)
+    timeouts = _server_timeouts(
+        context.settings,
+        web=session is not None,
+        video=any(isinstance(item, VideoToolSession) for item in context.provider.extras),
+    )
     for agent in (context.agent, *context.agents.agents.values()):
         agent.server_timeouts = dict(timeouts)
+
+
+async def _rebuild_video(context: AppContext) -> None:
+    """替换视频理解模型与会话；MCP 与联网会话不动。"""
+    cfg = context.settings.behavior.video
+    store = getattr(context, "group_config", None)
+    billing = getattr(context, "billing", None)
+    client = (
+        _build_video_llm(context.settings, billing=billing)
+        if billing is not None
+        else _build_video_llm(context.settings)
+    )
+    previous = getattr(context, "video_llm", None)
+    context.video_llm = client
+    if client is not None:
+        context.llms.append(client)
+    if previous is not None:
+        if previous in context.llms:
+            context.llms.remove(previous)
+        context.retired.append(previous)
+
+    def _resolve_video_llm():
+        dedicated = getattr(context, "video_llm", None)
+        if dedicated is not None:
+            return dedicated
+        ctx = tool_context_now()
+        return context.agents.resolve(ctx.channel, ctx.channel_id).agent.llm
+
+    session = VideoToolSession(
+        cfg,
+        _resolve_video_llm,
+        cfg_of=store.video_for if store is not None else None,
+    )
+    kept = [item for item in context.provider.extras if not isinstance(item, VideoToolSession)]
+    for item in context.provider.replace_extras([*kept, session]):
+        if item not in kept:
+            await _close_if_possible(item)
+
+    timeouts = _server_timeouts(
+        context.settings,
+        web=any(isinstance(item, WebToolSession) for item in context.provider.extras),
+        video=True,
+    )
+    for agent in (context.agent, *context.agents.agents.values()):
+        agent.server_timeouts = dict(timeouts)
+    await _drain_retired(context)
 
 
 async def _close_if_possible(target: Any) -> None:
@@ -920,10 +1113,11 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
         f"effort={chat_llm.reasoning_effort or 'default'}"
     )
     journal = _build_journal(settings)
+    chatlog = _build_chatlog(settings)
     billing = BillingStore()
     console = start_console(settings, config_path, journal=journal, billing=billing)
     try:
-        context = await assemble(settings, journal, billing=billing)
+        context = await assemble(settings, journal, billing=billing, chatlog=chatlog)
         if console is not None:
             # 实时读数与两个数据页也只能在装配完成后注入：控制台先于 MCP 探测启动，
             # 那时还没有组件可读。
@@ -936,17 +1130,30 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
                         reset=context.groupkb.reset,
                         detail=context.groupkb.notes_of,
                     ),
-                    "style": PageSource(snapshot=context.style.snapshot, reset=context.style.reset),
+                    "style": PageSource(
+                        snapshot=context.style.snapshot,
+                        reset=context.style.reset,
+                        drop_trait=context.style.drop_trait,
+                        set_block=context.style.set_block,
+                    ),
                 }
             )
             # 群名解析：控制台线程 → 机器人事件循环；API 未绑定或没白名单时返回空，
             # 页面用短标识兜底，不影响任何回复链路。
             loop = asyncio.get_running_loop()
-            console.attach_group_names(context.channel.group_directory(loop))
+            directories = {
+                account_id: raw_channel.group_directory(loop)
+                for account_id, raw_channel in context.channels.items()
+            }
+            default_account = context.settings.secrets.accounts[0].id if context.settings.secrets.accounts else ""
+            console.attach_group_names(AccountGroupDirectory(directories, default_account))
+            console.attach_group_accounts(context.account_map)
             # 分群接话配置：与运行期共用同一个 store，写盘后立即影响判定
             console.attach_group_config(context.group_config)
             console.attach_observe_status(context.watcher.observe_status)
             console.attach_blocklist(context.blocklist)
+            # 聊天记录：网关与回复通道写的就是这份内存
+            console.attach_chatlog(chatlog)
             # 保存即生效：控制台在 HTTP 线程里写盘，热更必须投递回这个循环
             console.attach_reload(make_reloader(context, config_path, loop))
         await context.serve()
@@ -954,6 +1161,7 @@ async def run(settings: Settings, config_path: str = DEFAULT_CONFIG_PATH) -> Non
         if console is not None:
             console.close()
         journal.close()
+        chatlog.close()
 
 
 def _build_journal(settings: Settings) -> ReplyJournal:
@@ -965,6 +1173,22 @@ def _build_journal(settings: Settings) -> ReplyJournal:
         f"loaded={journal.count()} file={journal.path or '-'}"
     )
     return journal
+
+
+def _build_chatlog(settings: Settings) -> ChatLog:
+    """按 ``webui.chat_*`` 创建聊天记录（容量 0 = 关闭；文件留空 = 只存内存）。"""
+    cfg = settings.behavior.webui
+    chatlog = ChatLog(
+        capacity=cfg.chat_capacity,
+        path=cfg.chat_file or None,
+        forward_parser=parse_forward,
+        forward_cleaner=collapse_forward,
+    )
+    get_logger(stage="config").info(
+        f"chat log {'on' if chatlog.enabled else 'off'} capacity={chatlog.capacity} "
+        f"groups={len(chatlog.groups())} file={chatlog.path or '-'}"
+    )
+    return chatlog
 
 
 def _live_view(context: AppContext) -> dict[str, Any]:

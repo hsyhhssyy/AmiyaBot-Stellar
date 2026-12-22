@@ -73,7 +73,9 @@ src/stellar/
 │   ├── billing.py       永久追加的 API 费用 JSONL、价格快照与聚合
 │   ├── wire.py          HTTP 报文采集：URL / 状态 / 头 / 体（凭据打码、体积截断）
 │   ├── journal.py       回复记录：环形缓冲 + 可选 JSONL 归档 + 统计聚合
-│   └── logging.py       日志格式，自动补 session_key / stage
+│   ├── accounts.py      群归属账号映射：记录与持久化群 → 账号 id（控制台按账号切换）
+│   ├── chatlog.py       群聊聊天记录：按群环形缓冲 + 可选 JSONL 归档（控制台聊天窗口）
+│   └── logging.py       日志格式：补 session_key / stage、框架重复输出去重、内存日志环
 ├── config/
 │   ├── models.py        pydantic 模型：默认值、约束、界面说明（Field 的 description）
 │   ├── loader.py        只读 config.yaml，一次性汇总校验
@@ -81,7 +83,9 @@ src/stellar/
 │   ├── blocklist.py     分群屏蔽名单：data/group-block（ignore / drop 两档）
 │   └── reload.py        保存后的热重载：哪些字段原地生效、哪些要重启
 ├── integrations/
-│   ├── llm.py           OpenAI 兼容客户端（tools / tool_calls / 图片 / 重试）
+│   ├── llm.py           OpenAI Chat Completions 客户端（tools / tool_calls / 图片 / 重试）
+│   ├── anthropic.py     Anthropic Messages 客户端（/v1/messages）
+│   ├── responses.py     OpenAI Responses 客户端（/v1/responses）
 │   ├── gemini.py        Gemini 原生协议客户端（generateContent）
 │   ├── media.py         图片下载 → data URL、结果预热（失败不抛）
 │   ├── websearch.py     DeepSeek 搜索/抓取 → 本地工具会话（超时/重试/配额/SSRF）
@@ -94,7 +98,7 @@ src/stellar/
 │       ├── channel.py   回复通道 + 按钮事件回应
 │       ├── chain.py     正文 / @ / 内联键盘的构造
 │       ├── state.py     群维度配置探测与缓存
-│       ├── groupinfo.py 群名称 / 群档案 / 在群状态解析与缓存（控制台展示）
+│       ├── groupinfo.py 群名称 / 群档案 / 在群状态解析与缓存 + 多账号目录路由（控制台展示）
 │       └── payload.py   事件体归一化
 ├── agent/
 │   ├── agent.py         多轮工具调用循环 + 各类降级
@@ -120,6 +124,7 @@ src/stellar/
 │   ├── ambient.py       旁听参与闸门与重导出门面（store / watcher 拆在同目录）
 │   ├── ambient_store.py 旁听数据结构、缓冲窗口与合并后台落盘
 │   ├── ambient_watcher.py  旁听 debounce 调度与接话执行
+│   ├── chat_channel.py  回复通道装饰器：把发出去的群消息抄进聊天记录
 │   ├── judge.py         灰区判官：放行之后、调模型之前的一次二分类
 │   ├── style.py         群风格采样 / 归纳 / 注入
 │   ├── groupkb.py       群记忆：采样 / 归纳 / 检索 / 注入
@@ -131,9 +136,11 @@ src/stellar/
 │   └── loader.py        读取 + 缓存 + 兜底
 ├── webui/               控制台（标准库 http.server；前端是入库的 Vue 3 + Naive UI 静态资源）
 │   ├── server.py        HTTP 服务、状态核心与 YAML 解析缓存
-│   ├── groups_api.py    群聊管理页接口（分群配置 / 观察状态 / 自调节撤销 / 屏蔽）
+│   ├── groups_api.py    群聊管理页接口（群配置 / 观察状态 / 聊天记录 / 自调节撤销 / 屏蔽）
 │   ├── profiles_api.py  模型配置页接口（预设 / 角色组合 / 连通测试）
 │   ├── stickers_api.py  表情包与音色管理页接口
+│   ├── logs_api.py      运行日志页接口（内存日志环 / 日志文件尾读）
+│   ├── chat_image.py    群聊图片代理：只允许 QQ 图床、不跟随跳转、限大小
 │   ├── schema.py        字段表：分组、标签、控件类型（默认值、约束与说明文字取自 config/models.py）
 │   ├── yamlpatch.py     文本级补丁：改值不丢注释
 │   ├── probe.py         模型配置页「测试连接」的连通性探测
@@ -203,6 +210,17 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 `context.messages` 存最后一次请求实际发出的消息快照（含工具回填），用来核对「模型到底看到了什么」。
 记录是旁路，写入失败只 warn，不影响回复。
 
+聊天记录（`core/chatlog.py`）是另一条旁路，服务的是人眼而不是排障：网关把收到的群消息
+抄进去，回复通道外面的 `ChatLogChannel` 把发出去的消息抄进去（文本分片、图片、语音、
+表情四条出口都经过同一个 `send`，所以在通道层抄一次就够）。它按群保留最近若干条，
+控制台「群聊管理 → 聊天记录」读同一份内存；与旁听缓冲的区别是：旁听用单调时钟、
+窗口只有几分钟，聊天记录用墙上时间、带昵称与图片、@ 名单、引用块、管理标记与合并转发条目，
+落盘也只为了重启后还能翻。合并转发的解析会合并「整段重复两遍」的平台形态（4 条变 8 条），
+迁移旧归档时同样走一遍。@ 名单里**没有机器人自己**：官方行为下机器人不进 mentions，
+所以网关在 `at_bot` 单列一项（该群 `ambient.names[0]`）——否则群里「@别人显示、@机器人不显示」。
+机器人发言会带上这次回复的记录 id（`RequestContext.reply_record_id`），控制台点气泡
+就按它打开抽屉里的链路详情——详情组件 `views/record_detail.js` 与「回复记录」页共用。
+
 「群聊管理」里的群风格与群记忆读的是组件自己的 `snapshot()`（内存里的档案 + 当前配置），
 由装配根以 `PageSource` 注入，控制台不反向 import 会话层。重置按钮走组件自身的
 `reset()`，与群里 `/memory reset`、`/style reset` 是同一条路径。
@@ -213,7 +231,7 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 
 | Protocol | 职责 | 实现 |
 |---|---|---|
-| `LLMClient` | `complete(messages, tools, ...)` → `LLMResponse` | `integrations/llm.py`（OpenAI 兼容）、`integrations/gemini.py`（Gemini 原生） |
+| `LLMClient` | `complete(messages, tools, ...)` → `LLMResponse` | `integrations/llm.py`（OpenAI）、`anthropic.py`（Anthropic）、`responses.py`（Responses）、`gemini.py`（Gemini） |
 | `TraceSink` | 一次运行的事件出口（Agent / 判官），实现必须同步且不抛异常 | `Pipeline` 绑到当前记录上 |
 | `ToolProvider` | `open_sessions()` 建会话、`list_tools()` 发现工具、`probe()` 启动探活 | `integrations/mcp/client.py`（MCP）、`integrations/composite.py`（拼内置工具） |
 | `ToolSession` | `call(name, args)` → `ToolResult`，run-scoped | 同上 |

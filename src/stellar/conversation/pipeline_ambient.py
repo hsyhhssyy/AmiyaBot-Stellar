@@ -77,6 +77,8 @@ class _PipelineAmbientMixin:
         started = time.monotonic()
         rec = self.journal.begin(ctx, mode=MODE_JOIN, origin="ambient") if self.journal is not None else None
         if rec is not None:
+            # 主动接话也是「机器人说的一句话」，聊天记录里同样要能点开它的链路
+            ctx.reply_record_id = str(rec.get("id") or "")
             self._write_verdict(rec, ctx, decision, transcript)
         try:
             return await self._join(ctx, decision, transcript, rec)

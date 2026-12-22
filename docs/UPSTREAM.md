@@ -75,13 +75,12 @@ openai>=3.39,<4
 
 ## Gemini 原生协议
 
-AstraFlow（`https://api.modelverse.cn`）的 Gemini 系列**只在原生协议**提供：OpenAI 兼容目录
-（`/v1/models`）里没有 `gemini-*`，`GET /v1/models/gemini-2.5-pro` 返回 `model not found`。
+官方 Gemini（`https://generativelanguage.googleapis.com/v1beta`）与 AstraFlow（`https://api.modelverse.cn/v1beta`）均使用原生协议。
 
 | 项 | 结论 |
 |---|---|
 | Endpoint | `POST {base}/v1beta/models/{model}:generateContent`（非流式）；流式是 `:streamGenerateContent`，本项目不用 |
-| 鉴权 | `Authorization: Bearer <key>`；官方 Gemini 用 `x-goog-api-key`，两个都发不影响 |
+| 鉴权 | 官方 `generativelanguage.googleapis.com` 仅发送 `x-goog-api-key`（带 `Authorization: Bearer` 会 401）；其余网关同时发送 `Authorization: Bearer <key>` 与 `x-goog-api-key` |
 | 请求体 | `contents[]`（`role` 只有 `user` / `model`）+ `systemInstruction` + `tools[].functionDeclarations` + `generationConfig` |
 | 工具结果 | `contents[].parts[].functionResponse = {name, response}`，role 是 `user`；靠**函数名**配对，没有 call id |
 | 参数 Schema | OpenAPI 3.0 子集：`additionalProperties` / `$schema` / `examples` 会整请求 400，必须在客户端裁掉 |
@@ -89,6 +88,30 @@ AstraFlow（`https://api.modelverse.cn`）的 Gemini 系列**只在原生协议*
 | 思考输出 | `parts[]` 里 `thought: true` 的文本段；`usageMetadata.thoughtsTokenCount` 另计 |
 | 工具签名 | Gemini 3 的 `thoughtSignature` 挂在 **part** 上，下一轮必须原样带回，缺了 400 |
 | 模型列表 | `GET {base}/v1beta/models` 只列 Gemini 系；不带 key 返回空数组 |
+
+## Anthropic Messages 协议
+
+接入见 `integrations/anthropic.py`。
+
+| 项 | 结论 |
+|---|---|
+| Endpoint | `POST {base}/v1/messages`（默认 `https://api.anthropic.com/v1`；已含 `/v1` 则拼 `/messages`） |
+| 鉴权 | `x-api-key: <key>` + `anthropic-version: 2023-06-01` |
+| 请求体 | 顶层 `system` + 严格交替的 `messages[]`（`tool_result` 归入 `user` 轮）+ `tools[].input_schema` |
+| 必填与思考 | `max_tokens` 必填（0 时默认 4096）；开启 `thinking` 时要求 `max_tokens > budget_tokens` 且必须省略 `temperature` |
+| 多轮思考 | `thinking` / `redacted_thinking` 块通过 `ToolCall.extra_content` 原样回传 |
+
+## OpenAI Responses 协议
+
+接入见 `integrations/responses.py`。
+
+| 项 | 结论 |
+|---|---|
+| Endpoint | `POST {base}/responses`（默认 `https://api.openai.com/v1`） |
+| 鉴权 | `Authorization: Bearer <key>` |
+| 请求体 | 顶层 `instructions` + `input[]`（`function_call` / `function_call_output`）+ 扁平 `tools[]`（不含 `function` 外壳） |
+| 限制 | 不支持 `stop`；开启 `reasoning` 时省略 `temperature`；`output_tokens` 已包含 `reasoning_tokens` |
+| 多轮思考 | `reasoning` 项通过 `ToolCall.extra_content` 原样回传 |
 
 ## DeepSeek 网页搜索 / 抓取
 
@@ -160,3 +183,16 @@ AstraFlow（`https://api.modelverse.cn`）的 Gemini 系列**只在原生协议*
 ### DeepSeek 费用
 
 人民币价格表：[模型与价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)，[搜索与抓取](https://api-docs.deepseek.com/zh-cn/guides/search/)，[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)。Flash 旧别名使用当前 Flash 单价。高峰工作日时段排除中国法定节假日，内置节假日数据覆盖 2026、2027 年，后续年份需同步维护。语音使用官方限时折扣价（可覆盖）。
+
+## B 站视频理解接口
+
+接入见 `integrations/video.py` 与 [`VIDEO.md`](VIDEO.md)。全部为 `api.bilibili.com` 公开 GET（当前免 wbi 签名），**必须带浏览器 `User-Agent` 与 `Referer: https://www.bilibili.com`**。
+
+| 项 | 结论 |
+|---|---|
+| 元数据 | `GET /x/web-interface/view?bvid=`（无 UA 返回 412）；`pages[]` 含分 P 的 `cid` 与 `duration` |
+| 标题反查 | `GET /x/web-interface/wbi/search/type?search_type=video&keyword=`（当前免 wbi 签名、免 Cookie；不带 `/wbi/` 会返回 HTML 404，裸传 `spi` 的 `buvid3` 会触发 `v_voucher`）；结果标题含 `<em class="keyword">` |
+| 视频混流 | `GET /x/player/playurl?bvid=&cid=&qn=32&fnval=1&platform=html5` 取 `durl[0]`（H.264 + AAC 单文件 mp4 与精确 `size`）；不用 `dash.video[]`（无音轨） |
+| 分离音轨 | `GET /x/player/playurl?bvid=&cid=&fnval=16` 取 `dash.audio[]`；番剧/付费/充电专属返回非 0 码 |
+| 抽帧雪碧图 | `GET /x/player/videoshot?bvid=&cid=&index=1`；图片 URL 以 `//` 开头需补 `https:` |
+| 媒体拉取 | `durl` / `dash.audio` / 雪碧图必须由本机带 `Referer` 流式下载（缺 `Referer` 稳定 403），不可把上游 URL 交给模型侧拉取 |

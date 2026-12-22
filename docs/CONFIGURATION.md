@@ -52,9 +52,15 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `qq_appid` | 是 | QQ 机器人 AppID |
-| `qq_client_secret` | 是 | QQ 机器人密钥（AppSecret），传给 `qq_global(client_secret=...)` |
+| `qq_appid` | 是（单账号写法） | QQ 机器人 AppID；配了 `accounts` 时可省，默认镜像第一个账号 |
+| `qq_client_secret` | 是（单账号写法） | QQ 机器人密钥（AppSecret），传给 `qq_global(client_secret=...)` |
 | `qq_token` | 否 | 群机器人 v2 不需要，仅频道老协议使用 |
+| `accounts[]` | 否 | 多机器人账号列表；非空时忽略上面的单账号字段，每个账号各起一个连接 |
+
+`accounts[]` 每项：`id`（账号标识，留空取 `qq_appid`，必须唯一）、`name`（界面显示名，留空同
+`id`）、`qq_appid`（必填）、`qq_client_secret`（必填）、`qq_token`（可选）。多个账号共用同一套
+行为配置与模型配置；群配置与学习档案按群 id 区分，回复记录、聊天记录与控制台「群聊管理」的
+账号切换按账号 id 归属。账号增删或凭据变化仍需重启（`secrets.*` 不热更）。
 
 > 老配置把 `llm_api_key` / `llm_model` / `llm_base_url` / `llm_vision_model` / `mcp_auth_token` /
 > `web_api_key` 写在这一段里也能启动：loader 会把它们抬到新位置并 warn 一次。
@@ -88,17 +94,17 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `provider` | `deepseek` | `deepseek` / `gemini` / `doubao` / `openai` / `astraflow_gemini`；决定默认端点、`thinking` 是否发送、思考档位词表 |
+| `provider` | `openai` | `openai` / `anthropic` / `responses` / `gemini`；决定接口协议与默认端点（旧厂商名 `deepseek` / `doubao` / `astraflow_gemini` 会自动折叠） |
 | `api_key` | **必填** | 大模型 API Key |
-| `base_url` | 空 | 端点；留空用 `provider` 的默认地址（DeepSeek 带 `/v1`、AstraFlow Gemini 带 `/v1beta`） |
+| `base_url` | 空 | 端点；留空用 `provider` 对应协议的默认地址（OpenAI/Anthropic/Responses 带 `/v1`、Gemini 带 `/v1beta`） |
 | `model` | **必填** | 模型名，必须支持 function calling |
-| `vision_model` | 空 | 读图时改用这个模型；**留空即复用 `model`** |
+| `vision_model` | 空 | 读图或解析视频（含音频/视频媒体）时改用这个模型；**留空即复用 `model`** |
 | `temperature` | `0.3` | 降低发散；开启思考后服务端会忽略它 |
 | `max_tokens` | `0` | 0 = 不传，跟随服务端默认。**思考内容也计入**，设 1024 会让回复被切断 |
 | `timeout_s` | `60` | 单次调用超时 |
 | `max_retries` | `2` | 429 / 5xx / 连接失败 / 超时的额外尝试；4xx **永不重试** |
 | `retry_base_s` | `0.5` | 指数退避基数（带 0.5~1.5 抖动） |
-| `thinking` | 空 | `enabled` / `disabled`。发不发由 provider 决定；豆包配了 `reasoning_effort` 会自动补 `enabled` |
+| `thinking` | 空 | `enabled` / `disabled`。由对应协议客户端按规范映射（OpenAI 如需私有 `thinking` 字段请写进 `extra_body`） |
 | `reasoning_effort` | 空 | `low` / `high` / `max` |
 | `join_thinking` / `join_reasoning_effort` | 空 | 主动接话单独覆盖；留空继承上面两项 |
 | `stop_sequences` | 四个角色标记 | 命中即截断。默认 `\n\nAssistant:` / `\n\nUser:` / `\nAssistant:` / `\nUser:`——模型偶尔在短回复后续写下一轮对话。空列表 = 不传；最多取前 4 个 |
@@ -133,81 +139,61 @@ cp config.yaml.example config.yaml   # 首次：空模板 → 填 4 个必填项
 
 实现上的约定：
 
-1. **`thinking` 必须走 `extra_body`**：DeepSeek 的 OpenAI 兼容接口里它是顶层字段，但 Python SDK
-   只认 `extra_body={"thinking": {...}}`，写成顶层会被静默忽略（`llm.build_chat_request` 已处理）。
-2. **带 tools 时必须回传 `reasoning_content`**：DeepSeek 要求把历史各轮的思考原样带回，否则直接 400。
-   链路是 `LLMResponse.reasoning` → `ChatMessage.reasoning` → `assistant.reasoning_content`。
-3. **开思考后 `temperature` 不起作用**，启动日志会 warn 一次；延迟也明显变长。
+1. **厂商私有 `thinking` 字段走 `extra_body`**：OpenAI 协议保持标准 Chat Completions 格式；
+   DeepSeek / 豆包等在 OpenAI 兼容接口里需要的 `{"thinking": {"type": ...}}` 可直接写进 `extra_body`
+   （`extra_body: {"thinking": {"type": "enabled"}}`）。
+2. **带 tools 时必须回传 `reasoning_content`**：OpenAI 协议把历史各轮的思考原样带回
+   （`LLMResponse.reasoning` → `ChatMessage.reasoning` → `assistant.reasoning_content`）。
+3. **开思考后 `temperature` 不起作用**（Anthropic / Responses 开思考时请求体会省去 `temperature`）；延迟也明显变长。
 4. **`max_tokens` 含思考内容**（`completion_tokens_details.reasoning_tokens` 是它的细分项）。
 
 `extra_body` 不能覆盖 `model` / `messages` / `tools` / `tool_choice` / `stream`，配置校验会拦。
 
-### 多提供商（DeepSeek / Gemini / 豆包 / OpenAI / AstraFlow Gemini）
+### 多协议（OpenAI / Anthropic / Responses / Gemini）
 
-`llm.provider` 一个开关决定三件事，换厂商只改它 + 紧接着的 `api_key` / `model`，不动代码：
+`llm.provider` 选择接口协议，配合 `base_url` 对接任意兼容厂商：
 
-| provider | 默认端点（`llm.base_url` 留空时） | `thinking` 字段 | `reasoning_effort` 词表 |
+| provider | 协议 | 默认端点（`llm.base_url` 留空时） | 思考映射 |
 |---|---|---|---|
-| `deepseek` | `https://api.deepseek.com/v1` | 发送 | low / high / max |
-| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai/` | **不发**（发了 400） | low / medium / high / xhigh |
-| `doubao` | `https://ark.cn-beijing.volces.com/api/v3` | 发送 | none ~ max 全档 |
-| `openai` | SDK 默认 | **不发** | low / medium / high |
-| `astraflow_gemini` | `https://api.modelverse.cn/v1beta` | 走 `thinkingConfig` | low / high / max |
+| `openai` | Chat Completions (`/chat/completions`) | `https://api.openai.com/v1` | `reasoning_effort`（`disabled` 时不发） |
+| `anthropic` | Anthropic Messages (`/v1/messages`) | `https://api.anthropic.com/v1` | `thinking.budget_tokens`（1024 / 8192 / 24576） |
+| `responses` | OpenAI Responses (`/responses`) | `https://api.openai.com/v1` | `reasoning.effort`（`max` 归一到 `high`） |
+| `gemini` | Gemini 原生 (`/v1beta/models/{model}:generateContent`) | `https://generativelanguage.googleapis.com/v1beta` | `thinkingConfig.thinkingBudget`（`disabled` → `0`） |
 
-`astraflow_gemini` 是唯一**不走 OpenAI 兼容层**的一项：它发
-`POST {base_url}/models/{model}:generateContent`，请求体是
-`contents` / `parts` / `tools[].functionDeclarations`。AstraFlow 的 Gemini 系列只在这层提供
-（`/v1/chat/completions` 的模型目录里没有 `gemini-*`），所以不能把 `/v1` 或
-`/v1beta/openai/` 填给它。
+**旧厂商名向后兼容**：老配置里的 `deepseek`、`doubao`、`astraflow_gemini` 读入时会自动迁移为对应协议与默认端点（若 `base_url` 留空）：
 
-- `base_url` 必须写到 **`/v1beta`**，代码在后面拼 `/models/{model}:generateContent`；
-  官方 Gemini 也可以指（填 `https://generativelanguage.googleapis.com/v1beta`）。
-- 思考：`thinking: disabled` → `thinkingBudget: 0`；配了 `reasoning_effort` →
-  low / high / max 映射成 1024 / 8192 / 24576。Gemini 3 / 4 建议两者都留空（它的思考关不掉，
-  档位由模型自己决定），留空就不发 `thinkingConfig`。
-- `temperature` 原样发送。Gemini 3 / 4 官方建议保持默认 `1.0`，配低容易进循环。
-- 多轮工具调用要回传 `thoughtSignature`：`ToolCall.extra_content` 自动透传，无需手配。
-- MCP 工具参数里的 `additionalProperties` / `$schema` 这类键会被裁掉——Gemini 的 Schema
-  只认 OpenAPI 3.0 子集，多一个键整个请求 400。
-- 图片：data URL 走 `inlineData`，公网 URL 走 `fileData`（mime 按后缀猜，未知按 `image/jpeg`）。
-- 缓存：`cache: true` 时把稳定段建成显式缓存，后续请求只带 `cache_id`。它与 `tools` 互斥，
-  所以只对无工具调用生效；怎么开、什么时候失效见 [`CACHING.md`](CACHING.md)。
+- `deepseek` → `provider: openai` + `base_url: https://api.deepseek.com/v1`
+- `doubao` → `provider: openai` + `base_url: https://ark.cn-beijing.volces.com/api/v3`
+- `astraflow_gemini` → `provider: gemini` + `base_url: https://api.modelverse.cn/v1beta`
 
-`llm.base_url` 填了就覆盖上表（自建网关 / 私有化部署）。发不发 `thinking` 完全由 provider 决定。
+各协议注意点：
 
-**跟着 provider 自动走的**：默认端点、`thinking` 是否发送、`reasoning_effort` 的合法值、
-豆包的 `thinking: enabled` 自动补齐、`thinking` 在请求体里的位置（`extra_body`）。
+- **`gemini`**：原生 `:generateContent` 请求体是 `contents` / `parts` / `tools[].functionDeclarations`。
+  - `base_url` 必须写到 **`/v1beta`**，代码在后面拼 `/models/{model}:generateContent`；官方 Gemini 留空即可，AstraFlow 填 `https://api.modelverse.cn/v1beta`。
+  - 官方 `generativelanguage.googleapis.com` 只发 `x-goog-api-key`；第三方网关（如 AstraFlow）同时带 `Authorization: Bearer`。
+  - `thinking: disabled` → `thinkingBudget: 0`；配了 `reasoning_effort` → low / high / max 映射成 1024 / 8192 / 24576。Gemini 3 / 4 建议两者都留空。
+  - `temperature` 原样发送。Gemini 3 / 4 官方建议保持默认 `1.0`，配低容易进循环。
+  - 多轮工具调用要回传 `thoughtSignature`：`ToolCall.extra_content` 自动透传，无需手配。
+  - MCP 工具参数里的 `additionalProperties` / `$schema` 这类键会被裁掉——Gemini 的 Schema 只认 OpenAPI 3.0 子集。
+  - 图片：data URL 走 `inlineData`，公网 URL 走 `fileData`（mime 按后缀猜，未知按 `image/jpeg`）。
+  - 缓存：`cache: true` 时把稳定段建成显式缓存，后续请求只带 `cache_id`。它与 `tools` 互斥，所以只对无工具调用生效；详情见 [`CACHING.md`](CACHING.md)。
+- **`anthropic`**：发 `POST {base_url}/messages`（`base_url` 不含 `/v1` 时自动补 `/v1/messages`），鉴权用 `x-api-key` + `anthropic-version`。
+  - `max_tokens` 为协议必填：`0` 时默认补 `4096`；开思考时自动确保 `max_tokens > budget_tokens` 并省略 `temperature`。
+  - 多轮工具调用如有思考块会暂存在 `ToolCall.extra_content` 并原样回传；连续同角色消息自动合并为单条 `content` 块数组。
+- **`responses`**：发 `POST {base_url}/responses`，首条 system 进 `instructions`，工具使用扁平定义，工具结果用 `function_call_output`。
+  - 不发送 `stop`（Responses API 不支持）；开启推理时省略 `temperature`。
+  - 多轮工具调用的 `reasoning` 项通过 `ToolCall.extra_content` 原样回传。
 
-**必须手改的只有两项**：`llm.api_key` 和 `llm.model`——模型名各家不通用。
+`llm.base_url` 填了就覆盖上表默认地址（自建网关 / 私有化部署）。
+
+**必须手改的只有三项**（换厂商时）：`llm.provider`（选择协议）、`llm.base_url`（非默认端点时填写）以及 `llm.api_key` / `llm.model`。
 主力模型原生支持读图时 `vision_model` 留空即可。
 
 **切换三步**：
 
-1. `llm.provider` 改成目标厂商；
+1. `llm.provider` 选定协议，`llm.base_url` 填目标网关端点（官方端点可留空）；
 2. `llm.api_key` 换该厂商的 key，`llm.model` 换模型名（各家不通用）；
-3. `web` / `tts` 走的是 DeepSeek 专属接口，与主模型无关：继续用就在
-   `web.api_key` / `tts.api_key` 各填一把 DeepSeek 官方 key（**开启时必填，没有回落**），
-   否则关掉这两段。
-
-**各家的差异**
-
-- **Gemini**：`reasoning_effort: max` 启动期就报错（词表里没有）；`medium` 会被 `_EFFORT_ALIASES`
-  归一成 `high`，到不了 8192 档；Gemini 3/4 关不掉思考，`thinking: disabled` 是空操作。
-  多轮工具调用要回传 `thought_signature`，由 `ToolCall.extra_content` 自动透传。
-  模型下线快（老模型对新用户直接 404），换模型前先 `models.list`。
-- **AstraFlow Gemini**：换模型前用 `GET /v1beta/models` 看有哪些 id（只列 Gemini 系；
-  不带 key 返回空数组）。模型名写错时 `:generateContent` 返回 404 `model not found`，
-  不是「模型不支持 function calling」。`max_tokens` 落到 `maxOutputTokens`（0 = 不传），
-  `stop_sequences` 最多取前 5 条。
-- **豆包**：`thinking` 与 DeepSeek 同写法（`extra_body.thinking`）。它要求 `reasoning_effort`
-  与 `thinking: enabled` 同时出现，**留空时由 provider 自动补**，不用手配。
-  部分新模型返回 `encrypted_content` 并要求回传，
-  本项目只透传 `reasoning_content`——遇到 `Invalid signature` 就换回返回 `reasoning_content` 的模型。
-- **思考内容的去向**：DeepSeek / 豆包会返回 `reasoning_content`，本项目只把它回传下一轮，
-  不落日志；Gemini 默认不返回。要看得单独查原生接口。
-
-`reasoning_effort` 与 `extra_body.google.thinking_config` **互斥**，同时给会被拒；
-`max_tokens` 含思考 token——设小 + `high` 会把答案截断，保持 `0`（不传）。
+3. `web` / `tts` 走的是独立接口，与主模型无关：继续用就在 `web.api_key` / `tts.api_key` 各填对应 key（**开启时必填，没有回落**），否则关掉这两段。
 
 生效确认看启动日志的 `llm provider=... base=... proxy=...` 与 `config loaded model=... effort=...`。
 
@@ -223,19 +209,21 @@ profiles:
     - id: "p1"                 # 组合与绑定都靠它；不能有空白，最长 32 字符
       name: "便宜模型"          # 显示名；留空时界面用 id
       llm:
-        provider: deepseek
+        provider: openai
+        base_url: "https://api.deepseek.com/v1"
         # 留空 = 复用默认模型的 api_key：同厂商换模型时只改 model
         api_key: ""
         model: "deepseek-chat"
         temperature: 0.7
     - id: "p3"
-      name: "AstraFlow"
+      name: "Gemini"
       llm:
-        provider: astraflow_gemini
+        provider: gemini
+        base_url: "https://api.modelverse.cn/v1beta"
         model: "gemini-3.8-flash"
   role_presets:                # 角色组合：一套模型搭配
     - id: "main"
-      name: "AstraFlow 主力"
+      name: "Gemini 主力"
       roles:
         chat: "p3"             # 群友看得见的回复
         join_prefilter: "p1"   # 接话前判断"要不要开口"，用户看不见
@@ -300,6 +288,25 @@ profiles:
 
 成本：按**成功请求** 5 元 / 1000 次（失败、空结果、超时不计费）。`quota_per_hour: 60`
 即最坏 0.3 元/小时的硬上限；把它调成 0 等于取消成本闸，启动时会 warn。
+
+## video
+
+B 站视频理解内置工具（`video_digest`），详细机制与选档规则见 [`VIDEO.md`](VIDEO.md)。
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 关掉 = 不暴露 `video_digest` 工具（支持按群覆盖） |
+| `profile` | `""` | 视频理解专用的 `profiles.items[].id`（需支持音视频）；留空沿用当前会话模型（全局唯一） |
+| `max_duration_s` | `600` | 视频档时长上限（秒），超出退回音频档（支持按群覆盖） |
+| `inline_max_bytes` | `14000000` | 视频/雪碧图原始字节上限（约 14MB，base64 后留余量在 20MB 内） |
+| `audio_max_bytes` | `8000000` | 音频档字节上限，超出退回抽帧档 |
+| `max_per_turn` | `1` | 每轮最多解析几个视频，防止同轮反复重跑（支持按群覆盖） |
+| `timeout_s` | `60` | 下载与内部模型调用共享预算（秒），应小于 `agent.total_timeout_s` |
+| `cache_ttl_s` | `604800` | 视频摘要缓存有效期（秒，0 = 关） |
+| `cache_max_entries` | `50` | 磁盘缓存最大条目数（LRU） |
+| `use_env_proxy` | `false` | 默认直连，与 MCP / 联网搜索一致 |
+
+配置台「系统配置 → 视频理解 → 理解模型」可直接选择模型预设；修改本段任意字段均支持配置台热重载。
 
 ## concurrency
 
@@ -611,6 +618,8 @@ profiles:
 | `backup_dir` | `""` | `config.yaml.bak` 的落点；留空 = 同目录。容器里单文件挂载时同目录不持久化，应指向挂载卷 |
 | `record_capacity` | `500` | 回复记录在内存里保留多少条；`0` = 不记录（「回复记录」页会显示已关闭） |
 | `record_file` | `data/reply-log.jsonl` | 记录归档（JSONL 追加写，超过 8MB 轮转）；留空 = 只存内存，重启即丢。启动时会把归档末尾若干条读回内存，换容器后仍能翻上一次运行 |
+| `chat_capacity` | `300` | 每个群在内存里保留多少条聊天记录；`0` = 不记录（「聊天记录」页签显示已关闭） |
+| `chat_file` | `data/chat-log.jsonl` | 聊天记录归档（JSONL 追加写，超过 8MB 轮转）；留空 = 只存内存。记的是群里原话，同样只给本机看 |
 
 > 绑定 `0.0.0.0` 等于把「能改全部凭据的后台」放到网络上，所以校验层不允许它没有口令。
 
@@ -638,14 +647,37 @@ npm --prefix frontend run build
 ```
 
 - 路由是 hash（`#/config`），刷新保持当前视图。主题默认跟随系统，也可手动切换，选择存在 `localStorage`。
-- 「群聊管理」是群级配置的唯一入口：左侧群列表，右侧是群档案（`/v2/groups/{openid}/info`
-  与 `/bot_state`）加四个页签——接话配置（含模型组合）、群风格、群知识库、用户屏蔽。
+- 「群聊管理」是群级配置的唯一入口：左侧顶部的「账号」下拉在多个机器人账号之间切换当前展示的
+  群列表（只有一个账号时禁用），再往下是群列表，右侧是群档案（`/v2/groups/{openid}/info`
+  与 `/bot_state`）加五个页签——聊天记录、群风格、群知识库、群配置（含模型组合）、屏蔽用户。
   群名与档案读不到时只降级那一块，配置照常可改；「所有群 · 默认」那一项写的是全局 `ambient`。
+  群归属按收到消息的账号记录在 `data/group-accounts.json`，切账号只过滤展示、不改群数据。
+  群风格页可手改：特征 tag 点 × 删这一条权重，注入文本可整段编辑（留空保存 = 恢复自动）。
+  两者写进 `data/style/` 的档案（`block_override` 与 `traits`），规则见 `BEHAVIOR.md` §11。
+- **聊天记录页签**是模拟聊天窗口：用户消息靠左、机器人回复靠右，每行先给名字与时间，
+  气泡里是正文（图片按缩略图平铺，语音与表情只标类型；QQ 图床有防盗链、原生链接又常是 http，
+  图片统一经 `/api/groups/chat/image` 同源代理，只放行 QQ 图床域名）；被引用的消息在气泡顶部还原成
+  引用块（发信人 + 两行正文 + 图片张数），@ 的人以蓝色名字内联（昵称来自群成员接口，
+  取不到时退回 openid 短标识），**@ 机器人自己**也显示成 `@阿米娅`（平台把机器人从
+  mentions 里排除了，名字由网关按该群 `ambient.names[0]` 补，与机器人发言名一致），
+  管理员名字前带标签；合并转发显示成卡片
+  （标题 + 前 4 行预览 + 「查看 N 条转发消息」），点开是一个只读聊天弹窗——
+  平台偶尔把同一段记录在正文里连写两遍，解析时按「整段完全重复」合并掉（单条重复的
+  复读消息保持原样），已存进归档的旧条目在启动加载时也一并合并；
+  气泡宽度跟随内容（`fit-content`），上限由行宽 `min(78%, 560px)` 给，短消息不会被
+  昵称与时间那一行撑宽——
+  这几样都是正文之外的独立字段，不单独记录就会只剩一句裸话。只 @ 不说话 / 纯语音 /
+  纯表情的「占位正文」是写给模型看的，聊天窗口不显示这串括号，只留 @ chip 与类型标签。
+  首屏取最近 60 条并滚到底；
+  往上滚到接近顶部就自动按 `before` 游标续翻一页（懒加载，补进来的旧消息不改变当前视口），
+  顶部同时保留「加载更早的消息」按钮作为键盘入口。窗口每 5 秒用 `after` 游标补新消息，
+  只有本来就贴着底部时才跟着滚动。机器人气泡可点：右侧抽屉打开这条回复的完整链路，
+  与「回复记录」页用的是同一个详情组件（`views/record_detail.js`），两边不会各画一版。
+  记录来自 `core/chatlog.py`，条数与归档见 `webui.chat_*`。
 - 字段控件由 `schema.py` 的 `kind` 决定：`bool`→开关、`int/float`→数字框、≤4 个选项默认用分段按钮、
   更多选项或 `dropdown=True`（如语音合成方式的长选项名）用下拉，避免控件超出列宽；
   `tags`→标签编辑器、`lines`→多行、`json`→带校验的多行、`secret`→密码框 +
   「已设置 · 尾号」+ 清除。
-  群聊管理的多行列表每行一项，保存时去掉行首尾空白和空行。
 - 选项不在配置枚举里、而来自运行时数据的字段写 `options_from`（目前只有 `profiles`：
   `stickers.learn_profile` 从 `profiles.items` 取候选，控制台在 `/api/config` 的
   `profileChoices` 里给）。这类字段恒用下拉，不因选项少而退化成分段按钮。
@@ -657,10 +689,15 @@ npm --prefix frontend run build
   再在 `webui/schema.py` 对应段加一行 `Field(...)`。出现新的 `kind` 时在 `core.js` 的 `StField` 里加一个分支。
 - 静态资源带 ETag（`no-cache` + 304）与 `Vary: Accept-Encoding`；vendor 同时提供 `.gz`，
   由服务端按请求头决定发哪份。
+- **`template:` 的模板字符串只放结构**：它是模板字符串，`\r` `\n` 在解析时就被换成真换行，
+  写进内联正则（`split(/\r?\n/)`）就成了跨行的半截正则，Vue 编译模板抛 SyntaxError、
+  整个视图空白、只在控制台留一行 `Invalid regular expression`。切分、正则、格式化都写成方法，
+  模板里只留 `@update:value="onLinesUpdate"`；确实要写在模板里就转义成 `\\n`。
+  守卫是 `tests/test_webui_assets.py`。
 - **外壳锁一屏**：`body` 与 `main` 都不滚动，滚动只发生在各视图自己的列表与表格里。
   新增视图时根节点要带 `class="view"`（或 `view-scroll`），并用 `flex: 1; min-height: 0`
   圈出内部滚动区，否则内容会被裁掉。已有的滚动区：`.view-scroll`、`.list-scroll`、
-  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.bill-table`。
+  `.split-main`、`.config-body`、`.gm-list`、`.gm-main`、`.gm-chat`、`.bill-table`、`.log-scroll`。
 - **控制台首屏**是「状态 + 体检 + 指标 + 趋势 + 活动」一屏：`/api/dashboard` 给运行态、聚合
   与累计费用，延迟趋势与状态条另取 `/api/records?limit=120`（只画最近 40 条），两者同频轮询。
   状态条右侧四项读数（并发、会话、最近活动、总费用）排 2×2；总费用来自 `billing` 段的
@@ -673,10 +710,21 @@ npm --prefix frontend run build
 - **事件详情按类型分块**：长文本（提示词 / 正文 / 工具回填）先显示；`http` / `wire`
   这类报文拆成「请求 / 响应 / 尝试记录」三块；其余对象各自成块；最后才是标量字段。
   折叠行右侧的 `HTTP 200` 是这一轮的实际状态码。
-- **回复记录页**按事件流组织（结构见 `ARCHITECTURE.md` §一次群消息的处理）：详情有
-  时间线 / 消息 / 上下文 / 原始四个页签。新增打点用 `core.journal.event(rec, stage, name, ...)`，
+- **回复记录页**是顶部筛选行 + 紧凑表格：列为时间、账号、状态、模式、渠道/群、用户、内容、
+  回复、耗时、事件；账号筛选只列出 `secrets.accounts`，点一行在右侧抽屉打开详情。
+  详情有 时间线 / 消息 / 上下文 / 原始四个页签，是独立组件 `views/record_detail.js`，
+  「群聊管理 → 聊天记录」里点机器人消息弹的抽屉复用的就是它。回复记录在侧栏归入「管理」组。
+  新增打点用 `core.journal.event(rec, stage, name, ...)`，
   `stage` 与 `name` 用短名（前端按 `stage` 过滤、按级别高亮），给人读的说明只放 `summary`；
   单步的输入输出放 `data`，键名保持稳定。打点是旁路，任何异常都由 `event` 内部吞掉。
+- **运行日志页**一行一条、按新到旧：默认读内存日志环（本次进程最近 1500 行，框架日志也在里面），
+  切「日志文件」读 `logging.file` 尾部。级别 / 阶段 / 会话 / 关键词的筛选在服务端做
+  （`core/logging.py` 的 `select_entries` 是两个来源共用的那一份语义），前端只负责显示，
+  不再二次过滤。3 秒轮询；滚出顶部即暂停跟随，正在读的那屏不该自己跳走。
+  两处懒加载：列表一次 100 条、滚到底用 `offset` 取更早的（累积上限 1000 条）；
+  单条正文截到 `PREVIEW_CHARS`、堆栈不在列表里传，展开时按 `id`（内存 `m<序号>`、
+  文件 `f<字节偏移>`）走 `/api/logs/entry` 取全文。轮询只刷新第一页，翻出来的旧条目按 id 合并保留。
+  数据源只读——清空日志靠运维删文件，页面上没有「清空」按钮。
 
 ### 界面文案
 

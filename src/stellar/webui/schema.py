@@ -33,6 +33,7 @@ from stellar.config.models import (
     StyleConfig,
     SystemConfig,
     TTSConfig,
+    VideoConfig,
     WebSearchConfig,
     WebUIConfig,
     overridable_fields,
@@ -105,6 +106,13 @@ SECRETS = Section(
             kind="secret",
             advanced=True,
         ),
+        Field(
+            "accounts",
+            "机器人账号列表（多账号）",
+            kind="json",
+            wide=True,
+            advanced=True,
+        ),
     ),
 )
 
@@ -144,6 +152,21 @@ WEBUI = Section(
         Field(
             "record_file",
             "记录归档文件",
+            kind="str",
+            mono=True,
+            advanced=True,
+        ),
+        Field(
+            "chat_capacity",
+            "聊天记录条数",
+            kind="int",
+            min=0,
+            max=2000,
+            advanced=True,
+        ),
+        Field(
+            "chat_file",
+            "聊天记录归档",
             kind="str",
             mono=True,
             advanced=True,
@@ -481,9 +504,10 @@ LLM = Section(
     fields=(
         Field(
             "provider",
-            "提供商",
+            "协议",
             kind="select",
-            options=("deepseek", "gemini", "doubao", "openai", "astraflow_gemini"),
+            options=("openai", "anthropic", "responses", "gemini"),
+            option_labels=("OpenAI", "Anthropic", "Responses", "Gemini"),
         ),
         Field("api_key", "模型 API Key", kind="secret", required=True),
         Field(
@@ -491,7 +515,7 @@ LLM = Section(
             "模型端点",
             kind="str",
             mono=True,
-            placeholder="https://api.deepseek.com/v1",
+            placeholder="https://api.openai.com/v1",
         ),
         Field(
             "model",
@@ -577,7 +601,7 @@ LLM = Section(
         Field(
             "cache",
             "复用提示词缓存",
-            show_if=("provider", "astraflow_gemini"),
+            show_if=("provider", "gemini"),
             advanced=True,
         ),
         Field(
@@ -587,7 +611,7 @@ LLM = Section(
             min=60,
             step=600,
             unit="秒",
-            show_if=("provider", "astraflow_gemini"),
+            show_if=("provider", "gemini"),
             advanced=True,
         ),
         Field(
@@ -726,6 +750,52 @@ WEB = Section(
         ),
         Field(
             "cache_max_entries", "缓存条目上限", kind="int", min=0, unit="条", advanced=True
+        ),
+        Field("use_env_proxy", "走环境代理", advanced=True),
+    ),
+)
+
+VIDEO = Section(
+    id="video",
+    title="视频理解",
+    fields=(
+        Field("enabled", "启用视频理解"),
+        Field("profile", "理解模型", kind="select", options_from="profiles", dropdown=True),
+        Field("max_duration_s", "视频档时长上限", kind="int", min=1, step=60, unit="秒"),
+        Field(
+            "inline_max_bytes",
+            "视频/雪碧图字节上限",
+            kind="int",
+            min=100000,
+            unit="字节",
+            advanced=True,
+        ),
+        Field(
+            "audio_max_bytes",
+            "音频字节上限",
+            kind="int",
+            min=100000,
+            unit="字节",
+            advanced=True,
+        ),
+        Field("max_per_turn", "单轮视频上限", kind="int", min=1, max=5, unit="个"),
+        Field("timeout_s", "单次预算", kind="float", min=1, step=5, unit="秒"),
+        Field(
+            "cache_ttl_s",
+            "摘要缓存",
+            kind="float",
+            min=0,
+            step=3600,
+            unit="秒",
+            advanced=True,
+        ),
+        Field(
+            "cache_max_entries",
+            "缓存条目上限",
+            kind="int",
+            min=0,
+            unit="条",
+            advanced=True,
         ),
         Field("use_env_proxy", "走环境代理", advanced=True),
     ),
@@ -1136,12 +1206,12 @@ SYSTEM = Section(
     fields=(Field("allow_expense_query", "允许机器人查询费用"),),
 )
 
-
 SECTIONS: tuple[Section, ...] = (
     SYSTEM,
     SECRETS,
     MCP,
     WEB,
+    VIDEO,
     TTS,
     BOT,
     REPLY,
@@ -1169,6 +1239,7 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
     "llm": LLMConfig,
     "mcp": MCPSection,
     "web": WebSearchConfig,
+    "video": VideoConfig,
     "style": StyleConfig,
     "groupkb": GroupKBConfig,
     "stickers": StickerConfig,
@@ -1182,10 +1253,11 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
 }
 
 # 凭据段没有默认值可实例化（必填字段），显式列出空默认
-SECRET_DEFAULTS: dict[str, str] = {
+SECRET_DEFAULTS: dict[str, Any] = {
     "qq_appid": "",
     "qq_token": "",
     "qq_client_secret": "",
+    "accounts": [],
 }
 
 SERVER_FIELDS: tuple[Field, ...] = (

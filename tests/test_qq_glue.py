@@ -24,6 +24,7 @@ from amiyabot.builtin.messageChain import Chain
 from stellar.config import BehaviorConfig, LLMConfig, ReplyConfig, Secrets, Settings
 from stellar.conversation.interaction import BUTTON_EXPIRED_REPLY
 from stellar.conversation.tickets import ButtonTicketStore
+from stellar.core.chatlog import ROLE_USER, ChatLog
 from stellar.core.contracts import Button, RequestContext
 from stellar.gateway import QQBotGateway
 from stellar.integrations.qq.chain import (
@@ -832,3 +833,62 @@ async def test_loop_guard_releases_when_someone_else_speaks() -> None:
     # 换人说话即重置，原来的 OTHERBOT 又能触发一次
     assert await dispatch(_fake_message(text="再说一句", is_at=True, user_id="OTHERBOT", message_id="m9")) is True
     assert len(pipeline.seen) == 5
+
+
+# ---------------------------------------------------------------------------
+# 聊天记录：@ 机器人自己
+# ---------------------------------------------------------------------------
+
+
+async def test_mentioning_the_bot_records_its_own_at_name() -> None:
+    """平台把机器人从 mentions 排除了：@ 它时聊天窗口会少一个 chip，网关要补回来。"""
+    log = ChatLog(capacity=5)
+    gateway = QQBotGateway.build(_settings(), _StubPipeline(), chatlog=log)
+
+    await _dispatch(gateway, _fake_message(text="这关怎么打", is_at=True))
+
+    items, _ = log.history("GROUP")
+    assert items[0]["role"] == ROLE_USER
+    assert items[0]["at"] == [], "官方行为：机器人不进 mentions"
+    assert items[0]["at_bot"] == "阿米娅", "机器人自己的名字要单独补"
+
+
+async def test_plain_group_message_has_no_bot_at_name() -> None:
+    """旁边聊天不该被记成 @我：这个 chip 只在真被点名时出现。"""
+    log = ChatLog(capacity=5)
+    gateway = QQBotGateway.build(_settings(), _StubPipeline(), chatlog=log)
+
+    await _dispatch(gateway, _fake_message(text="今晚打什么"))
+
+    items, _ = log.history("GROUP")
+    assert items[0]["at_bot"] == ""
+
+
+async def test_bot_at_name_follows_group_ambient_names() -> None:
+    """分群改了「名字」就按该群的名字显示，与机器人发言名一致。"""
+    from stellar.config import AmbientConfig
+
+    log = ChatLog(capacity=5)
+    gateway = QQBotGateway.build(
+        _settings(),
+        _StubPipeline(),
+        ambient_cfg_of=lambda _group: AmbientConfig(names=["兔兔"]),
+        chatlog=log,
+    )
+
+    await _dispatch(gateway, _fake_message(text="在吗", is_at=True))
+
+    items, _ = log.history("GROUP")
+    assert items[0]["at_bot"] == "兔兔"
+
+
+async def test_bare_mention_records_no_model_placeholder_text() -> None:
+    """「只 @ 不说话」的正文是给模型看的占位标记：聊天窗口只留 @ chip，不铺括号。"""
+    log = ChatLog(capacity=5)
+    gateway = QQBotGateway.build(_settings(), _StubPipeline(), chatlog=log)
+
+    await _dispatch(gateway, _fake_message(text="", is_at=True))
+
+    items, _ = log.history("GROUP")
+    assert items[0]["text"] == "", "占位标记不该出现在聊天记录里"
+    assert items[0]["at_bot"] == "阿米娅"

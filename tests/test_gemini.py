@@ -1,4 +1,4 @@
-"""Gemini 原生协议（``astraflow_gemini``）：请求体组装、响应解析与重试语义。
+"""Gemini 原生协议（``gemini``）：请求体组装、响应解析与重试语义。
 
 被锁住的性质：
 
@@ -71,7 +71,7 @@ def test_tool_schema_drops_keys_gemini_rejects() -> None:
 
 def test_tools_and_tool_config_are_attached() -> None:
     request = build_generate_request(
-        LLMConfig(provider="astraflow_gemini"), [ChatMessage(role="user", content="hi")], [_TOOL]
+        LLMConfig(provider="gemini"), [ChatMessage(role="user", content="hi")], [_TOOL]
     )
 
     assert request["tools"][0]["functionDeclarations"][0]["name"] == "amiya_search"
@@ -137,7 +137,7 @@ def test_consecutive_tool_results_share_one_turn() -> None:
 
 def test_images_split_between_inline_and_file_data() -> None:
     request = build_generate_request(
-        LLMConfig(provider="astraflow_gemini"),
+        LLMConfig(provider="gemini"),
         [
             ChatMessage(
                 role="user",
@@ -155,7 +155,7 @@ def test_images_split_between_inline_and_file_data() -> None:
 
 def test_generation_config_follows_config_and_effort() -> None:
     """max_tokens=0 不传；stop 截到 5 条；思考档位落到 thinkingBudget。"""
-    cfg = LLMConfig(provider="astraflow_gemini", temperature=0.6, max_tokens=0)
+    cfg = LLMConfig(provider="gemini", temperature=0.6, max_tokens=0)
     request = build_generate_request(cfg, [ChatMessage(role="user", content="hi")], [])
     generation = request["generationConfig"]
     assert generation["temperature"] == 0.6
@@ -163,7 +163,7 @@ def test_generation_config_follows_config_and_effort() -> None:
     assert generation["stopSequences"] == LLMConfig().stop_sequences
 
     cfg = LLMConfig(
-        provider="astraflow_gemini",
+        provider="gemini",
         max_tokens=512,
         stop_sequences=["a", "b", "c", "d", "e", "f"],
         thinking="enabled",
@@ -282,7 +282,7 @@ class _FakeHttp:
 
 
 def _client(steps: list[Any], **overrides: Any) -> tuple[GeminiClient, _FakeHttp]:
-    cfg = LLMConfig(provider="astraflow_gemini", max_retries=overrides.pop("max_retries", 1), **overrides)
+    cfg = LLMConfig(provider="gemini", max_retries=overrides.pop("max_retries", 1), **overrides)
     client = GeminiClient(api_key="sk-test", model="gemini-2.5-pro", base_url="https://gw.test/v1beta", cfg=cfg)
     fake = _FakeHttp(steps)
     client._client = fake  # 测试注入：不建真连接
@@ -360,16 +360,44 @@ async def test_aclose_closes_pool() -> None:
     assert fake.closed is True
 
 
-def test_assemble_picks_gemini_client_for_provider() -> None:
-    """装配层按 provider 选客户端：只有 astraflow_gemini 走原生协议，其余仍是 OpenAI 兼容层。"""
+async def test_gemini_auth_headers_depend_on_host() -> None:
+    """官方 Gemini 收到 Authorization: Bearer 会 401；自定义网关则双头都带。"""
+    official = GeminiClient(
+        api_key="k-official",
+        model="gemini-2.5-pro",
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+    )
+    gateway = GeminiClient(
+        api_key="k-gw",
+        model="gemini-2.5-pro",
+        base_url="https://api.modelverse.cn/v1beta",
+    )
+    try:
+        assert "authorization" not in {k.lower() for k in official._client.headers}
+        assert official._client.headers["x-goog-api-key"] == "k-official"
+        assert gateway._client.headers["authorization"] == "Bearer k-gw"
+        assert gateway._client.headers["x-goog-api-key"] == "k-gw"
+    finally:
+        await official.aclose()
+        await gateway.aclose()
+
+
+def test_assemble_picks_client_for_each_protocol() -> None:
+    """装配层按四协议选客户端：OpenAI / Anthropic / Responses / Gemini。"""
     pytest.importorskip("amiyabot", reason="装配层会连带导入 QQ 适配器")
 
     from stellar.app import _build_llm
+    from stellar.integrations.anthropic import AnthropicClient
     from stellar.integrations.llm import OpenAICompatibleClient
+    from stellar.integrations.responses import ResponsesClient
 
-    gemini = _build_llm(LLMConfig(provider="astraflow_gemini", api_key="k", model="gemini-2.5-pro"))
-    openai = _build_llm(LLMConfig(provider="deepseek", api_key="k", model="deepseek-flash"))
+    gemini = _build_llm(LLMConfig(provider="gemini", api_key="k", model="gemini-2.5-pro"))
+    openai = _build_llm(LLMConfig(provider="openai", api_key="k", model="gpt-4o-mini"))
+    anthropic = _build_llm(LLMConfig(provider="anthropic", api_key="k", model="claude-sonnet"))
+    responses = _build_llm(LLMConfig(provider="responses", api_key="k", model="gpt-5"))
 
     assert isinstance(gemini, GeminiClient)
-    assert gemini.base_url_label == "api.modelverse.cn"
+    assert gemini.base_url_label == "generativelanguage.googleapis.com"
     assert isinstance(openai, OpenAICompatibleClient)
+    assert isinstance(anthropic, AnthropicClient)
+    assert isinstance(responses, ResponsesClient)

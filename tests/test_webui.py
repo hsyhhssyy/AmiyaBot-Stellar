@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import stat
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -30,7 +32,10 @@ from stellar.config import BehaviorConfig, Secrets, check_config
 from stellar.core.billing import BillingStore, day_of
 from stellar.core.contracts import RequestContext
 from stellar.core.journal import ReplyJournal
+from stellar.core.logging import LogRing
+from stellar.webui import chat_image
 from stellar.webui import server as console
+from stellar.webui.logs_api import PREVIEW_CHARS
 from stellar.webui.schema import (
     PROFILE_FIELDS,
     SECTIONS,
@@ -585,6 +590,69 @@ def test_save_seeded_when_file_absent(work_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_chat_image_rejects_non_qq_hosts_and_schemes() -> None:
+    """图片代理不是开放代理：白名单外的域名、非 http(s)、带凭据的 URL 一律拒绝。"""
+    for url in ("https://example.com/a.png", "http://127.0.0.1/a.png"):
+        status, body, _mime = chat_image.fetch_image(url)
+        assert status == 403
+        assert body == b""
+    for url in ("", "ftp://gchat.qpic.cn/a.png", "file:///etc/passwd", "not-a-url"):
+        status, body, _mime = chat_image.fetch_image(url)
+        assert status == 400
+        assert body == b""
+
+
+def test_chat_image_sends_qq_referer_and_returns_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """图床按 Referer 拦直连：代理必须替浏览器带上 QQ 的 Referer。"""
+
+    class _Response:
+        headers = {"Content-Type": "image/png; charset=binary", "Content-Length": "4"}
+
+        def read(self, size: int = -1) -> bytes:
+            return b"\x89PNG"
+
+        def __enter__(self) -> _Response:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    seen: dict[str, str] = {}
+
+    def _open(request: object, timeout: float = 0) -> _Response:
+        seen["url"] = request.full_url
+        seen["referer"] = request.headers.get("Referer") or ""
+        return _Response()
+
+    monkeypatch.setattr(chat_image, "_opener", SimpleNamespace(open=_open))
+
+    status, body, mime = chat_image.fetch_image("https://gchat.qpic.cn/a.png?term=1")
+
+    assert (status, body, mime) == (200, b"\x89PNG", "image/png")
+    assert seen["url"].startswith("https://gchat.qpic.cn/")
+    assert "q.qq.com" in seen["referer"]
+
+
+def test_chat_image_rejects_non_image_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Html:
+        headers = {"Content-Type": "text/html"}
+
+        def read(self, size: int = -1) -> bytes:
+            return b"<html>"
+
+        def __enter__(self) -> _Html:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    monkeypatch.setattr(chat_image, "_opener", SimpleNamespace(open=lambda *_a, **_k: _Html()))
+
+    status, body, _mime = chat_image.fetch_image("https://multimedia.nt.qq.com.cn/x")
+    assert status == 415
+    assert body == b""
+
+
 def test_token_match_is_constant_time_and_strict() -> None:
     assert console.token_matches("abc", "abc") is True
     assert console.token_matches("abc", "abd") is False
@@ -709,6 +777,188 @@ def test_clear_records_empties_memory(work_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 运行日志页：内存环与日志文件尾读
+# ---------------------------------------------------------------------------
+
+
+def _log_item(text: str, level: int = logging.INFO, **extra: object) -> logging.LogRecord:
+    record = logging.LogRecord("stellar.test", level, __file__, 1, text, None, None)
+    for key, value in extra.items():
+        setattr(record, key, value)
+    return record
+
+
+def _logs_state(work_dir: Path, capacity: int = 50) -> tuple[console._State, LogRing]:
+    """日志页的数据源用独立的内存环：不碰进程全局，也不受其它用例影响。"""
+    state = _state(_write(work_dir))
+    ring = LogRing(capacity)
+    state.log_ring = ring
+    return state, ring
+
+
+def test_logs_page_reads_ring_and_filters(work_dir: Path) -> None:
+    state, ring = _logs_state(work_dir)
+    ring.append(_log_item("would_join reason=question", session_key="group:1", stage="ambient"))
+    ring.append(_log_item("llm timeout after 30s", logging.WARNING, session_key="group:2", stage="llm"))
+    ring.append(_log_item("llm failed", logging.ERROR, session_key="group:1", stage="llm"))
+
+    body = state.logs({})
+    assert body["ok"] is True and body["source"] == "memory" and body["available"] is True
+    assert body["total"] == 3 and body["capacity"] == 50
+    assert [item["msg"] for item in body["entries"]] == [
+        "llm failed",
+        "llm timeout after 30s",
+        "would_join reason=question",
+    ]
+    assert body["stages"] == ["ambient", "llm"]
+    assert body["levels"] == {"debug": 0, "info": 1, "warn": 1, "error": 1}
+    assert body["level_name"] == "INFO"
+    assert body["file"].endswith("stellar.log")
+
+    assert state.logs({"level": ["warn"]})["matched"] == 2
+    assert state.logs({"stage": ["llm"]})["matched"] == 2
+    assert state.logs({"q": ["timeout"]})["matched"] == 1
+    assert state.logs({"session": ["group:1"]})["matched"] == 2
+    assert len(state.logs({"limit": ["1"]})["entries"]) == 1
+    # 非法级别当作「全部」，不静默返回空列表
+    assert state.logs({"level": ["nope"]})["matched"] == 3
+
+
+def test_logs_page_reads_log_file_tail(work_dir: Path) -> None:
+    """文件来源：按 LOG_FORMAT 解析，堆栈这类续行归到上一条。"""
+    state, _ = _logs_state(work_dir)
+    log_path = work_dir / "stellar.log"
+    log_path.write_text(
+        "2026-01-02 03:04:05 INFO    stellar.llm session=group:1 stage=llm 收到响应 tokens=12\n"
+        "2026-01-02 03:04:06 WARNING stellar.llm session=group:1 stage=llm 重试 attempt=2\n"
+        "Traceback (most recent call last):\n"
+        "ValueError: 坏掉了\n"
+        "2026-01-02 03:04:07 ERROR   stellar.webui session=- stage=webui console bound\n",
+        encoding="utf-8",
+    )
+    state.settings.behavior.logging.file = str(log_path)
+
+    body = state.logs({"source": ["file"]})
+    assert body["available"] is True and body["source"] == "file"
+    assert body["total"] == 3
+    messages = [item["msg"] for item in body["entries"]]
+    assert messages[0].startswith("console bound")
+    assert "重试" in messages[1] and "ValueError" in messages[1]
+    assert body["entries"][1]["level"] == "warn"
+    assert body["entries"][0]["session"] == "-"
+    assert body["file"] == str(log_path)
+    assert state.logs({"source": ["file"], "q": ["ValueError"]})["matched"] == 1
+
+
+def test_logs_page_file_source_without_file(work_dir: Path) -> None:
+    """没配文件、文件还不存在：都要说清楚，而不是报错或假装有内容。"""
+    state, _ = _logs_state(work_dir)
+
+    state.settings.behavior.logging.file = str(work_dir / "nope.log")
+    missing = state.logs({"source": ["file"]})
+    assert missing["available"] is True and missing["entries"] == [] and missing["total"] == 0
+
+    state.settings.behavior.logging.file = ""
+    disabled = state.logs({"source": ["file"]})
+    assert disabled["available"] is False and disabled["reason"]
+
+
+def test_logs_page_works_in_rescue_mode(work_dir: Path) -> None:
+    """救援模式没有 Settings：内存环照读，文件来源直说不可用。"""
+    state = console._State(config_path=_write(work_dir), settings=None, boot_error="配置坏了")
+    state.log_ring = LogRing(5)
+    state.log_ring.append(_log_item("boot failed", logging.ERROR, stage="config"))
+
+    body = state.logs({})
+    assert body["ok"] is True and body["total"] == 1 and body["level_name"] == ""
+    assert body["entries"][0]["stage"] == "config"
+    assert state.logs({"source": ["file"]})["available"] is False
+
+
+def test_logs_page_pages_with_offset(work_dir: Path) -> None:
+    """懒加载：先给一屏，往下翻用 offset 取更早的行。"""
+    state, ring = _logs_state(work_dir)
+    for index in range(5):
+        ring.append(_log_item(f"第 {index} 条", session_key="group:1", stage="llm"))
+
+    first = state.logs({"limit": ["2"]})
+    assert [item["msg"] for item in first["entries"]] == ["第 4 条", "第 3 条"]
+    assert first["matched"] == 5
+
+    second = state.logs({"limit": ["2"], "offset": ["2"]})
+    assert [item["msg"] for item in second["entries"]] == ["第 2 条", "第 1 条"]
+    assert second["matched"] == 5
+
+    past = state.logs({"limit": ["2"], "offset": ["99"]})
+    assert past["entries"] == [] and past["matched"] == 5
+
+
+def test_logs_page_ships_preview_and_fetches_full_text(work_dir: Path) -> None:
+    """长正文只发预览；展开时按 id 取全文，堆栈不在列表里传。"""
+    state, ring = _logs_state(work_dir)
+    ring.append(_log_item("长" * 2000, session_key="group:1", stage="llm"))
+
+    entry = state.logs({})["entries"][0]
+    assert entry["clipped"] is True and entry["chars"] == 2000
+    assert len(entry["msg"]) == PREVIEW_CHARS
+
+    full = state.log_entry({"id": [entry["id"]]})
+    assert full["ok"] is True and len(full["entry"]["msg"]) == 2000
+
+    ring.append(_log_item("短行"))
+    short = state.logs({})["entries"][0]
+    assert short["clipped"] is False and short["chars"] == 2
+
+
+def test_logs_page_stack_only_on_demand(work_dir: Path) -> None:
+    """堆栈比正文长：列表只报长度，点了才拿。"""
+    state, ring = _logs_state(work_dir)
+    try:
+        raise ValueError("坏掉了")
+    except ValueError:
+        record = logging.LogRecord("stellar.test", logging.ERROR, __file__, 1, "调用失败", None, None)
+        record.exc_info = sys.exc_info()
+        record.session_key = "group:1"
+        record.stage = "llm"
+    ring.append(record)
+
+    entry = state.logs({})["entries"][0]
+    assert entry["exc"] == "" and entry["exc_chars"] > 0
+    assert "ValueError: 坏掉了" in state.log_entry({"id": [entry["id"]]})["entry"]["exc"]
+
+    assert state.log_entry({"id": ["m999999"]})["ok"] is False
+    assert state.log_entry({})["ok"] is False
+
+
+def test_logs_page_reads_file_entry_by_id(work_dir: Path) -> None:
+    """文件来源：id 是字节偏移，取全文从那条开始、到下一行时间戳为止。"""
+    state, _ = _logs_state(work_dir)
+    log_path = work_dir / "stellar.log"
+    log_path.write_text(
+        "2026-01-02 03:04:05 INFO    stellar.llm session=group:1 stage=llm " + "长" * 900 + "\n"
+        "Traceback (most recent call last):\n"
+        "ValueError: 坏掉了\n"
+        "2026-01-02 03:04:06 INFO    stellar.llm session=group:1 stage=llm 下一条\n",
+        encoding="utf-8",
+    )
+    state.settings.behavior.logging.file = str(log_path)
+
+    body = state.logs({"source": ["file"], "limit": ["10"]})
+    long_entry = [item for item in body["entries"] if "长" in item["msg"]][0]
+    assert long_entry["clipped"] is True
+    assert len(long_entry["msg"]) == PREVIEW_CHARS
+
+    full = state.log_entry({"source": ["file"], "id": [long_entry["id"]]})
+    assert full["ok"] is True
+    assert full["entry"]["msg"].count("长") == 900
+    assert "ValueError" in full["entry"]["msg"]
+    assert "下一条" not in full["entry"]["msg"]
+
+    # 文件滚动/截断后偏移对不上：说清楚，不返回错位文本
+    assert state.log_entry({"source": ["file"], "id": ["f999999999"]})["ok"] is False
+
+
+# ---------------------------------------------------------------------------
 # HTTP 层：新接口的鉴权与清空
 # ---------------------------------------------------------------------------
 
@@ -754,6 +1004,14 @@ def test_console_http_routes_and_auth(work_dir: Path) -> None:
     try:
         assert _get(handle.url + "/api/dashboard")[0] == 401
         assert _get(handle.url + "/api/records")[0] == 401
+        assert _get(handle.url + "/api/logs")[0] == 401
+
+        assert _get(handle.url + "/api/logs/entry?id=m1")[0] == 401
+
+        status, body = _get(handle.url + "/api/logs", token="s3cret")
+        assert status == 200 and body["ok"] is True and body["source"] == "memory"
+        status, body = _get(handle.url + "/api/logs/entry?id=m1", token="s3cret")
+        assert status == 200 and body["ok"] in (True, False)
 
         status, body = _get(handle.url + "/api/dashboard", token="s3cret")
         assert status == 200
@@ -945,6 +1203,66 @@ def test_reset_handler_failure_returns_500(work_dir: Path) -> None:
     status, payload = state.reset_page("kb", "g1")
     assert status == 500
     assert payload["ok"] is False
+
+
+def test_style_trait_delete_passes_through(work_dir: Path) -> None:
+    """删特征：三个参数齐全才转发给组件，缺一个就 400。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    calls: list[tuple[str, str, str]] = []
+    state.sources["style"] = console.PageSource(
+        snapshot=lambda: {"enabled": True},
+        drop_trait=lambda group, bucket, value: calls.append((group, bucket, value)) or True,
+    )
+
+    status, payload = state.delete_style_trait({"group_id": "g1", "bucket": "fillers", "value": "佬"})
+    assert status == 200
+    assert payload["removed"] is True
+    assert calls == [("g1", "fillers", "佬")]
+
+    assert state.delete_style_trait({"group_id": "g1", "bucket": "fillers"})[0] == 400
+    assert state.delete_style_trait({"bucket": "fillers", "value": "佬"})[0] == 400
+
+
+def test_style_trait_delete_failure_is_reported(work_dir: Path) -> None:
+    state, _ = _state_with_journal(_write(work_dir))
+
+    def boom(_group: str, _bucket: str, _value: str) -> bool:
+        raise OSError("磁盘只读")
+
+    state.sources["style"] = console.PageSource(snapshot=lambda: {}, drop_trait=boom)
+    status, payload = state.delete_style_trait({"group_id": "g1", "bucket": "fillers", "value": "佬"})
+    assert status == 500
+    assert payload["ok"] is False
+
+
+def test_style_block_save_replaces_text(work_dir: Path) -> None:
+    """存注入文本：空串是「交还自动」，非字符串直接拒。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    saved: list[tuple[str, str]] = []
+    state.sources["style"] = console.PageSource(
+        snapshot=lambda: {"enabled": True},
+        set_block=lambda group, text: saved.append((group, text)) or True,
+    )
+
+    status, payload = state.save_style_block({"group_id": "g1", "text": "这个群说话像打电报。"})
+    assert status == 200
+    assert payload["manual"] is True
+
+    status, payload = state.save_style_block({"group_id": "g1", "text": ""})
+    assert status == 200
+    assert payload["manual"] is False
+    assert saved == [("g1", "这个群说话像打电报。"), ("g1", "")]
+
+    assert state.save_style_block({"group_id": "g1", "text": 5})[0] == 400
+    assert state.save_style_block({"text": "x"})[0] == 400
+
+
+def test_style_edit_needs_handler(work_dir: Path) -> None:
+    """只读装配（没有手改回调）时返回 404，而不是假装成功。"""
+    state, _ = _state_with_journal(_write(work_dir))
+    state.sources["style"] = console.PageSource(snapshot=lambda: {"enabled": True})
+    assert state.delete_style_trait({"group_id": "g1", "bucket": "fillers", "value": "佬"})[0] == 404
+    assert state.save_style_block({"group_id": "g1", "text": "x"})[0] == 404
 
 
 def test_page_detail_is_fetched_only_when_asked(work_dir: Path) -> None:

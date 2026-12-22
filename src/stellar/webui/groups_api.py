@@ -1,4 +1,4 @@
-"""控制台群聊管理（分群配置、观察状态、自调节与用户屏蔽）State Mixin。"""
+"""控制台群聊管理（聊天记录、按群配置、观察状态、自调节与用户屏蔽）State Mixin。"""
 
 from __future__ import annotations
 
@@ -21,12 +21,26 @@ from stellar.config.models import (
     overridable_sections,
     section_model,
 )
+from stellar.core.accounts import AccountGroupMap
 from stellar.core.logging import get_logger
 from stellar.integrations.group_tune import ambient_to_levels
 from stellar.webui.schema import describe_group_fields, describe_group_sections
 
 _log = get_logger(stage="webui")
 GROUP_PROBE_LIMIT = 24
+# 聊天记录一页多少条：够铺满一屏多一点，再多就是一次请求里塞几百个气泡
+CHAT_PAGE_DEFAULT = 80
+CHAT_PAGE_LIMIT = 200
+
+
+def _int_query(params: dict[str, list[str]], key: str, default: int, low: int, high: int) -> int:
+    """取一个夹在 ``[low, high]`` 的整数查询参数；非法值退回默认值。"""
+    raw = (params.get(key) or [""])[0]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
 
 
 def _ambient_from_raw(raw: dict[str, Any]) -> AmbientConfig:
@@ -69,16 +83,88 @@ def _overridable_dump(behavior: BehaviorConfig) -> dict[str, dict[str, Any]]:
 class _GroupsStateMixin:
     """群聊列表、详情、分群全段覆盖、自调节撤销与屏蔽名单方法集。"""
 
-    def group_names(self, group_ids: list[str]) -> dict[str, Any]:
+    def _accounts_view(self) -> list[dict[str, Any]]:
+        """当前配置了哪些机器人账号（群聊管理切换与回复记录账号列共用）。"""
+        settings = self.settings
+        if settings is None:
+            return []
+        return [
+            {"id": account.id, "name": account.name or account.id, "appid": account.qq_appid}
+            for account in settings.secrets.accounts
+        ]
+
+    def _default_account_id(self) -> str:
+        accounts = self._accounts_view()
+        return accounts[0]["id"] if accounts else ""
+
+    def _group_account(self, group_id: str) -> str:
+        """这个群属于哪个账号：优先持久映射，其次聊天记录，最后回落到默认账号。"""
+        group = str(group_id or "").strip()
+        if not group:
+            return self._default_account_id()
+        store: AccountGroupMap | None = getattr(self, "group_accounts", None)
+        if store is not None:
+            owner = store.account_of(group)
+            if owner:
+                return owner
+        local: dict[str, str] = getattr(self, "_group_account_local", None) or {}
+        if local.get(group):
+            return local[group]
+        chatlog = getattr(self, "chatlog", None)
+        if chatlog is not None:
+            owner = chatlog.account_of(group)
+            if owner:
+                return owner
+        return self._default_account_id()
+
+    def _bind_group_account(self, group_id: str, account: str) -> None:
+        owner = str(account or "").strip()
+        group = str(group_id or "").strip()
+        if not owner or not group:
+            return
+        if not isinstance(getattr(self, "_group_account_local", None), dict):
+            self._group_account_local = {}
+        self._group_account_local[group] = owner
+        store: AccountGroupMap | None = getattr(self, "group_accounts", None)
+        if store is not None:
+            try:
+                store.bind(owner, group)
+            except Exception as exc:  # 展示归属失败不能挡住保存
+                _log.debug(f"group account bind failed err={type(exc).__name__}: {exc}")
+
+    def _directory_call(self, name: str, account: str, *args: Any) -> Any:
+        """调群目录方法；支持带 account 的路由目录，也兼容只收位置参数的测试替身。"""
+        directory = self.group_directory
+        if directory is None:
+            return None
+        fn = getattr(directory, name)
+        if account:
+            try:
+                return fn(*args, account=account)
+            except TypeError:
+                pass
+        return fn(*args)
+
+    def group_names(self, group_ids: list[str], account: str = "") -> dict[str, Any]:
         """批量把群标识解析成群名；失败也返回 ``ok``，由前端用短标识兜底。"""
         directory = self.group_directory
         if directory is None:
             return {"ok": True, "names": {}, "error": "群名称解析不可用（控制台未连上机器人）"}
         try:
-            names, error = directory.resolve(group_ids)
+            names, error = self._directory_call("resolve", account, group_ids)
         except Exception as exc:  # 展示层失败不该让请求 500
-            return {"ok": True, "names": {}, "error": f"群名称解析失败（{type(exc).__name__}）"}
-        return {"ok": True, "names": names, "error": error}
+            return {"ok": True, "names": {}, "error": f"群名称解析失败（{type(exc).__name__}）", "reasons": {}}
+        # 每个群为什么没有名字：11253 是没白名单、11255 是群已注销、超时是网络。
+        # 页面上用同一条「短标识」兜底，原因只能在这里带出来，否则只能翻日志。
+        reasons: dict[str, str] = {}
+        reason_of = getattr(directory, "reasons", None)
+        if callable(reason_of):
+            try:
+                raw_reasons = self._directory_call("reasons", account, group_ids)
+                reasons = {str(key): str(value) for key, value in (raw_reasons or {}).items()}
+            except Exception as exc:  # 拿不到原因不影响名字本身
+                _log.debug(f"group name reasons failed err={type(exc).__name__}: {exc}")
+        return {"ok": True, "names": names, "error": error, "reasons": reasons}
 
     def _archive_snapshot(self, name: str) -> dict[str, Any]:
         """读某个学习档案组件的快照；没装配或读失败一律当空。"""
@@ -109,12 +195,10 @@ class _GroupsStateMixin:
         }
         return {"presets": presets, "bindings": bindings, "active": str(folded.get("active") or "")}
 
-    def groups_view(self) -> dict[str, Any]:
-        """群聊管理页：群列表 + 模型组合 + 接话字段表。
-
-        群来自四个来源：模型绑定、群风格档案、群记忆档案、分群覆盖文件。
-        只出现过一次、又没绑定的群也要列出来——否则控制台没有入口给它加配置。
-        """
+    def groups_view(self, account: str = "") -> dict[str, Any]:
+        """群聊管理页：群列表 + 模型组合 + 接话字段表（可按账号切换展示的群）。"""
+        accounts = self._accounts_view()
+        selected_account = str(account or "").strip() or (accounts[0]["id"] if accounts else "")
         profile = self._group_profile()
         style = self._archive_snapshot("style")
         groupkb = self._archive_snapshot("kb")
@@ -138,10 +222,16 @@ class _GroupsStateMixin:
         if block_store is not None:
             # 只被屏蔽过、还没学到东西的群也要列出来，否则名单没有入口管理
             ids |= set(block_store.groups())
+        if self.chatlog is not None:
+            # 只在聊天记录里出现过的群也要列出来，否则那个聊天窗口没有入口
+            ids |= set(self.chatlog.groups())
 
         preset_names = {item["id"]: item["name"] for item in profile["presets"]}
         groups: list[dict[str, Any]] = []
         for group_id in ids:
+            owner = self._group_account(group_id)
+            if selected_account and accounts and owner != selected_account:
+                continue
             style_item = style_groups.get(group_id) or {}
             kb_item = kb_groups.get(group_id) or {}
             preset = profile["bindings"].get(group_id, "")
@@ -162,6 +252,7 @@ class _GroupsStateMixin:
                     "override_count": override_count,
                     "blocked_count": len(block_store.users(group_id)) if block_store is not None else 0,
                     "observing": self._group_observe_status(group_id),
+                    "account": owner,
                 }
             )
         groups.sort(key=lambda item: (-item["messages"], item["id"]))
@@ -176,6 +267,8 @@ class _GroupsStateMixin:
         return {
             "ok": True,
             "groups": groups,
+            "accounts": accounts,
+            "account": selected_account,
             "presets": profile["presets"],
             "active": profile["active"],
             "bindings": [{"group": group, "preset": preset} for group, preset in profile["bindings"].items()],
@@ -211,22 +304,86 @@ class _GroupsStateMixin:
             return {}
         return data if isinstance(data, dict) else {}
 
-    def group_membership(self, group_ids: list[str]) -> dict[str, Any]:
+    def group_membership(self, group_ids: list[str], account: str = "") -> dict[str, Any]:
         """批量判断机器人在不在群：只返回判得出来的项，``None`` 的群不进结果。"""
         directory = self.group_directory
         if directory is None:
             return {"ok": True, "states": {}, "error": "在群状态解析不可用（控制台未连上机器人）"}
         try:
-            states, error = directory.membership(group_ids[:GROUP_PROBE_LIMIT])
+            states, error = self._directory_call("membership", account, group_ids[:GROUP_PROBE_LIMIT])
         except Exception as exc:  # 展示层失败不该让请求 500
             return {"ok": True, "states": {}, "error": f"在群状态解析失败（{type(exc).__name__}）"}
         return {"ok": True, "states": states, "error": error}
 
-    def group_detail(self, group_id: str) -> tuple[int, dict[str, Any]]:
+    def group_chat(self, params: dict[str, list[str]]) -> dict[str, Any]:
+        """某个群的聊天记录（旧→新）。
+
+        两种取法：``before=<seq>`` 向前翻页（``has_more`` 说明还有更早的），
+        ``after=<seq>`` 只取增量（窗口自动刷新用）。
+        """
+        group = (params.get("group") or [""])[0].strip()
+        account = (params.get("account") or [""])[0].strip()
+        if not group:
+            return {"ok": False, "message": "缺少群标识", "messages": [], "total": 0}
+        log = self.chatlog
+        if log is None:
+            return {"ok": True, "enabled": False, "messages": [], "total": 0, "has_more": False}
+        messages, has_more = log.history(
+            group,
+            limit=_int_query(params, "limit", CHAT_PAGE_DEFAULT, 1, CHAT_PAGE_LIMIT),
+            before=_int_query(params, "before", 0, 0, 2**31),
+            after=_int_query(params, "after", 0, 0, 2**31),
+            account=account,
+        )
+        return {
+            "ok": True,
+            "enabled": log.enabled,
+            "group": group,
+            "account": account or self._group_account(group),
+            "messages": messages,
+            "total": log.count(group),
+            "has_more": has_more,
+        }
+
+    def group_members(self, params: dict[str, list[str]]) -> dict[str, Any]:
+        """把 @ 的 member_openid 还原成群昵称（聊天窗口用；失败就显示短标识）。"""
+        group = (params.get("group") or [""])[0].strip()
+        account = (params.get("account") or [""])[0].strip()
+        raw = (params.get("users") or [""])[0]
+        ids = [part.strip() for part in raw.split(",") if part.strip()][:20]
+        if not group or not ids:
+            return {"ok": True, "names": {}, "error": ""}
+        directory = self.group_directory
+        if directory is None:
+            return {"ok": True, "names": {}, "error": "成员昵称解析不可用（控制台未连上机器人）"}
+        resolve = getattr(directory, "members", None)
+        if not callable(resolve):
+            return {"ok": True, "names": {}, "error": "成员昵称解析不可用（适配器版本偏低）"}
+        try:
+            names, error = self._directory_call("members", account, group, ids)
+        except Exception as exc:  # 展示层失败不该让请求 500
+            return {"ok": True, "names": {}, "error": f"成员昵称解析失败（{type(exc).__name__}）"}
+        return {"ok": True, "names": names, "error": error}
+
+    def clear_group_chat(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """清空某个群的聊天记录（只清内存视图；归档随轮转淘汰）。"""
+        group = str(payload.get("group") or "").strip()
+        if not group:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+        self._bind_group_account(group, str(payload.get("account") or ""))
+        log = self.chatlog
+        if log is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "message": "聊天记录未就绪（救援模式）"}
+        removed = log.clear(group)
+        _log.info(f"group chat cleared group={group[:8]}… count={removed}")
+        return HTTPStatus.OK, {"ok": True, "group": group, "removed": removed}
+
+    def group_detail(self, group_id: str, account: str = "") -> tuple[int, dict[str, Any]]:
         """单个群：实时档案 + 模型绑定 + 接话覆盖 + 风格/记忆明细。"""
         target = str(group_id or "").strip()
         if not target:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少群标识"}
+        account_hint = str(account or "").strip() or self._group_account(target)
 
         profile = self._group_profile()
         preset = profile["bindings"].get(target, "")
@@ -236,7 +393,7 @@ class _GroupsStateMixin:
         info_error = "群信息解析不可用（控制台未连上机器人）"
         if self.group_directory is not None:
             try:
-                info, info_error = self.group_directory.detail(target)
+                info, info_error = self._directory_call("detail", account_hint, target)
             except Exception as exc:  # 展示层失败不该让请求 500
                 info, info_error = {}, f"群信息解析失败（{type(exc).__name__}）"
 
@@ -300,6 +457,7 @@ class _GroupsStateMixin:
         return HTTPStatus.OK, {
             "ok": True,
             "group": target,
+            "account": account_hint,
             "info": info,
             "info_error": info_error,
             "in_group": in_group,
@@ -360,13 +518,16 @@ class _GroupsStateMixin:
             return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "message": str(exc)}
         except OSError as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
+        account = str(payload.get("account") or "").strip()
+        self._bind_group_account(group, account)
         _log.info(f"group ambient saved group={group[:8]}… fields={len(saved)}")
         return HTTPStatus.OK, {
             "ok": True,
             "group": group,
+            "account": account or self._group_account(group),
             "version": store.version_of(group),
             "overrides": saved,
-            "view": self.groups_view(),
+            "view": self.groups_view(account),
         }
 
     def save_group_config(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -417,14 +578,17 @@ class _GroupsStateMixin:
         except OSError as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
         total = sum(len(fields) for fields in override.sections.values())
+        account = str(payload.get("account") or "").strip()
+        self._bind_group_account(group, account)
         _log.info(f"group config saved group={group[:8]}… fields={total} version={override.version}")
         return HTTPStatus.OK, {
             "ok": True,
             "group": group,
+            "account": account or self._group_account(group),
             "version": override.version,
             "section_overrides": override.sections,
             "overrides": override.ambient,
-            "view": self.groups_view(),
+            "view": self.groups_view(account),
         }
 
     def reset_group_self_tune(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -445,14 +609,16 @@ class _GroupsStateMixin:
         except OSError as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"写盘失败：{exc}"}
         _log.info(f"group self_tune reset group={group[:8]}… cleared={cleared}")
+        account = str(payload.get("account") or "").strip()
         return HTTPStatus.OK, {
             "ok": True,
             "group": group,
+            "account": account or self._group_account(group),
             "cleared": cleared,
             "version": store.version_of(group),
             "section_overrides": store.override_sections(group),
             "overrides": store.override(group),
-            "view": self.groups_view(),
+            "view": self.groups_view(account),
         }
 
     def delete_group(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -507,17 +673,31 @@ class _GroupsStateMixin:
                 _log.warning(f"group archive reset failed name={name} group={group[:8]}… err={exc}")
                 removed[name] = False
 
+        chat_cleared = 0
+        if self.chatlog is not None:
+            chat_cleared = self.chatlog.clear(group)
+
+        account = str(payload.get("account") or "").strip()
+        store_map: AccountGroupMap | None = getattr(self, "group_accounts", None)
+        if store_map is not None:
+            try:
+                store_map.forget(group)
+            except Exception as exc:
+                _log.debug(f"group account forget failed err={type(exc).__name__}: {exc}")
         _log.info(
-            f"group deleted group={group[:8]}… unbound={unbound} overrides={cleared} archives={removed}"
+            f"group deleted group={group[:8]}… unbound={unbound} overrides={cleared} "
+            f"archives={removed} chat={chat_cleared}"
         )
         return HTTPStatus.OK, {
             "ok": True,
             "group": group,
+            "account": account,
             "unbound": unbound,
             "cleared_overrides": cleared,
             "cleared_blocked": blocked_cleared,
             "archives": removed,
-            "view": self.groups_view(),
+            "cleared_chat": chat_cleared,
+            "view": self.groups_view(account),
         }
 
     def save_blocked(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -548,6 +728,7 @@ class _GroupsStateMixin:
             {"user_id": item.user_id, "level": item.level, "added_at": item.added_at}
             for item in store.users(group)
         ]
+        self._bind_group_account(group, str(payload.get("account") or ""))
         return HTTPStatus.OK, {
             "ok": True,
             "group": group,

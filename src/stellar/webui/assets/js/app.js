@@ -20,6 +20,7 @@
     groups: '<circle cx="9" cy="8" r="3"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><circle cx="17" cy="9.5" r="2.2"/><path d="M16 14.4c2.2.2 3.9 1.7 4.5 4.1"/>',
     billing: '<rect x="3" y="5" width="18" height="14" rx="2.2"/><path d="M3 9.5h18M15.5 15h2.5"/>',
     records: '<path d="M4 6.5h16"/><path d="M4 12h16"/><path d="M4 17.5h10"/>',
+    logs: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><path d="m7.5 10 2 2-2 2"/><path d="M12.5 14h4"/>',
     stickers: '<rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="9" cy="9.5" r=".8" fill="currentColor"/><circle cx="15" cy="9.5" r=".8" fill="currentColor"/><path d="M8.5 14.2c1.8 2.4 5.2 2.4 7 0"/>',
     menu: '<path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
@@ -45,14 +46,15 @@
       label: "运行",
       items: [
         { key: "dashboard", label: "控制台", icon: "dashboard" },
-        { key: "records", label: "回复记录", icon: "records" },
         { key: "billing", label: "费用", icon: "billing" },
+        { key: "logs", label: "运行日志", icon: "logs" },
       ],
     },
     {
       label: "管理",
       items: [
         { key: "groups", label: "群聊管理", icon: "groups" },
+        { key: "records", label: "回复记录", icon: "records" },
         { key: "profiles", label: "模型配置", icon: "profiles" },
         { key: "stickers", label: "表情包", icon: "stickers" },
         { key: "config", label: "系统配置", icon: "config" },
@@ -60,7 +62,7 @@
     },
   ];
 
-  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", groups: "群聊管理", records: "回复记录", billing: "费用", stickers: "表情包" };
+  const TITLES = { dashboard: "控制台", config: "系统配置", profiles: "模型配置", groups: "群聊管理", records: "回复记录", billing: "费用", logs: "运行日志", stickers: "表情包" };
 
   function currentFromHash() {
     const raw = (location.hash || "").replace(/^#\/?/, "").trim();

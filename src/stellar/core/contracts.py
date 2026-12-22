@@ -40,16 +40,21 @@ STICKER_ONLY_TEXT = "〔表情〕"
 # 只引用了机器人自己的一条消息、没写别的：引用内容在 quoted_* 里，正文用这个顶替。
 QUOTED_SELF_TEXT = "（引用了你上一条消息）"
 
+# 以上都是**给模型看的**占位标记，不是用户真的打了这些字。
+# 控制台的聊天窗口按 @ / 语音 / 表情 / 引用块各自渲染，原样显示这串括号反而像乱码。
+PLACEHOLDER_TEXTS = frozenset({AT_ONLY_TEXT, VOICE_ONLY_TEXT, STICKER_ONLY_TEXT, QUOTED_SELF_TEXT})
+
 # 内置 web 工具（搜索/抓取）在工具注册表里的「服务端」名。
 #
 # 它们不走 MCP，但工具链把「服务端 + 工具名」当作唯一标识（命名去重、超时表、
 # 日志维度），所以给它们一个固定的伪服务端名，和真 MCP 服务并列。
 # 判定「知识库是否可用」时必须把它排除——搜索能用不代表干员数据能查到。
 WEB_TOOL_SERVER = "web"
+VIDEO_TOOL_SERVER = "video"
 SYSTEM_TOOL_SERVER = "stellar_system"
 GROUP_TUNE_TOOL_SERVER = "stellar_group"
 BUILTIN_TOOL_SERVERS: frozenset[str] = frozenset(
-    {WEB_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
+    {WEB_TOOL_SERVER, VIDEO_TOOL_SERVER, SYSTEM_TOOL_SERVER, GROUP_TUNE_TOOL_SERVER}
 )
 
 
@@ -272,6 +277,9 @@ class RequestContext:
     channel_id: str = ""
     guild_id: str = ""
     message_id: str = ""
+    # 收到这条消息的机器人账号（多账号时区分回复通道、聊天记录归属与记录筛选）
+    account_id: str = ""
+    account_name: str = ""
     is_admin: bool = False
     has_image: bool = False
     image_urls: list[str] = field(default_factory=list)  # 平台侧原图 URL（尚未下载）
@@ -279,6 +287,9 @@ class RequestContext:
     # 这个标记只用于日志与统计——「语音占比」是判断要不要接真正的 ASR 的依据。
     has_voice: bool = False
     session_key: str = ""  # 由 memory.build_session_key() 填充
+    # 本次处理对应的回复记录 id（控制台「聊天记录」点机器人消息时按它开详情）。
+    # 记录关闭时为空字符串——没有记录可看，聊天窗口里那条气泡也就不该可点。
+    reply_record_id: str = ""
     origin: Origin = "mention"  # 来路：direct / mention / ambient
     at_target: list[str] = field(default_factory=list)  # 这条消息 @ 了哪些人（不含机器人）
     reference_message_id: str = ""  # 引用的消息 id（引用机器人时是「被点名」的强信号）
@@ -529,6 +540,7 @@ __all__ = [
     "ToolSession",
     "ToolSpec",
     "TraceSink",
+    "VIDEO_TOOL_SERVER",
     "VOICE_ONLY_TEXT",
     "WEB_TOOL_SERVER",
     "tool_call_scope",

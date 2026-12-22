@@ -50,6 +50,7 @@ _REBUILD_PREFIXES: tuple[tuple[str, str], ...] = (
     ("profiles.", "profiles"),
     ("tts.", "tts"),
     ("web.", "web"),
+    ("video.", "video"),
 )
 _REBUILD_FIELDS: dict[str, str] = {
     "concurrency.max_concurrent": "limiter",
@@ -103,6 +104,9 @@ def paths_of(settings: Settings) -> dict[str, Any]:
     flat = _flatten(settings.behavior)
     flat.update(_flatten(settings.profiles, "profiles."))
     flat.update(_flatten(settings.secrets, "secrets."))
+    if getattr(settings.secrets, "_legacy_single", False):
+        # 单账号简写会推导出 accounts：变更已由 secrets.qq_* 表达，别重复报需重启
+        flat.pop("secrets.accounts", None)
     return flat
 
 

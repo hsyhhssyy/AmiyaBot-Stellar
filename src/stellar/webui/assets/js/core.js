@@ -55,6 +55,8 @@
     confirm: { open: false, message: "", issues: [] },
     voices: { loading: false, loaded: false, error: "", preset: [], custom: [] },
     groupNames: {},
+    groupNameReasons: {},
+    activeAccount: "",
     groupNameError: "",
     theme: "light",
     scheme: "auto",
@@ -188,30 +190,106 @@
 
   // ------------------------------------------------------------------ 群名
 
-  const GROUP_NAME_RETRY_MS = 60 * 1000;
-  const GROUP_NAME_BATCH_SIZE = 50;
-  const groupNameRetryAt = new Map();
+  // 一批请求结束后的冷却：只用来合并「几个视图同时要名字」的突发，不再让新 id 干等一分钟
+  const GROUP_NAME_COOLDOWN_MS = 3000;
+  // 一次问几个群：服务端批量解析有总时限（4 秒）且并发上限 4，几十个群一次问，
+  // 慢的那个会把整批拖到超时；切成 4 个一组，每块只等一轮，名字随返回一批批补上。
+  const GROUP_NAME_CHUNK = 4;
+  let groupNamePending = [];
+  let groupNameBusy = false;
+  let groupNameCooldownUntil = 0;
+  let groupNameFlushTimer = 0;
+  // 正在单独优先解析的群：用户点开一个群时不排队等首屏那一批
+  const groupNamePriority = new Set();
 
-  function needGroupNames(ids) {
-    const now = Date.now();
-    const missing = [...new Set(ids)].filter(id => id && !Object.hasOwn(store.groupNames, id)
-      && (groupNameRetryAt.get(id) || 0) <= now);
-    for (const id of missing) groupNameRetryAt.set(id, now + GROUP_NAME_RETRY_MS);
-    for (let offset = 0; offset < missing.length; offset += GROUP_NAME_BATCH_SIZE) {
-      loadGroupNames(missing.slice(offset, offset + GROUP_NAME_BATCH_SIZE));
+  function needGroupNames(ids, options = {}) {
+    const missing = ids.filter((id) => id && !(id in store.groupNames));
+    if (!missing.length) return;
+    for (const id of missing) if (!groupNamePending.includes(id)) groupNamePending.push(id);
+    if (groupNameBusy) return;  // 进行中的那一批结束后会自动接着问
+    const wait = groupNameCooldownUntil - Date.now();
+    // force 只给「刷新 / 点开某个群」这类用户显式动作：服务端对失败有 5 分钟缓存，
+    // 重试通常只是一次本地查询；但用户动了手还看着短标识，会以为按钮没生效。
+    if (wait > 0 && !options.force) {
+      scheduleGroupNameFlush(wait);
+      return;
     }
+    flushGroupNames();
+  }
+
+  function scheduleGroupNameFlush(delay) {
+    if (groupNameFlushTimer) return;
+    groupNameFlushTimer = window.setTimeout(() => {
+      groupNameFlushTimer = 0;
+      flushGroupNames();
+    }, Math.max(0, delay));
+  }
+
+  function flushGroupNames() {
+    if (groupNameFlushTimer) {
+      window.clearTimeout(groupNameFlushTimer);
+      groupNameFlushTimer = 0;
+    }
+    if (groupNameBusy) return;
+    const ids = groupNamePending;
+    groupNamePending = [];
+    if (!ids.length) return;
+    groupNameBusy = true;
+    groupNameCooldownUntil = Date.now() + GROUP_NAME_COOLDOWN_MS;
+    loadGroupNames(ids).finally(() => {
+      groupNameBusy = false;
+      // 排队期间新来的 id 不能等下一次「谁想起来再叫一声」才问
+      if (groupNamePending.length) {
+        scheduleGroupNameFlush(Math.max(0, groupNameCooldownUntil - Date.now()));
+      }
+    });
+  }
+
+  function applyGroupNames(data) {
+    if (data.names) {
+      for (const [id, name] of Object.entries(data.names)) {
+        store.groupNames[id] = name;
+        delete store.groupNameReasons[id];
+      }
+    }
+    for (const [id, reason] of Object.entries(data.reasons || {})) store.groupNameReasons[id] = reason;
+    store.groupNameError = data.error || "";
   }
 
   async function loadGroupNames(ids) {
-    try {
-      const { data } = await request(`/api/group-names?ids=${encodeURIComponent(ids.join(","))}`);
-      if (data.names) {
-        for (const [id, name] of Object.entries(data.names)) store.groupNames[id] = name;
+    for (let index = 0; index < ids.length; index += GROUP_NAME_CHUNK) {
+      const chunk = ids.slice(index, index + GROUP_NAME_CHUNK);
+      try {
+        const accountPart = store.activeAccount ? `&account=${encodeURIComponent(store.activeAccount)}` : "";
+      const { data } = await request(`/api/group-names?ids=${encodeURIComponent(chunk.join(","))}${accountPart}`);
+        // 最后一块的错误才留：前一块成功、后一块失败时，提示对应的是还没名字的那些群
+        applyGroupNames(data);
+      } catch (error) {
+        store.groupNameError = String(error);
+        return; // 网络断了就停手：剩下的等冷却结束或用户刷新
       }
-      store.groupNameError = data.error || "";
-    } catch (error) {
-      store.groupNameError = String(error);
     }
+  }
+
+  async function preferGroupName(id) {
+    // 用户点开一个群：单独问它一个，不等首屏那一批（每块要几秒，等他看到 openid 就晚了）
+    if (!id || store.groupNames[id] || groupNamePriority.has(id)) return;
+    groupNamePriority.add(id);
+    try {
+      const accountPart = store.activeAccount ? `&account=${encodeURIComponent(store.activeAccount)}` : "";
+      const { data } = await request(`/api/group-names?ids=${encodeURIComponent(id)}${accountPart}`);
+      applyGroupNames(data);
+      groupNamePending = groupNamePending.filter((item) => item !== id);
+    } catch (error) {
+      // 这里失败不打扰：列表顶部的批量结果会说明原因
+    } finally {
+      groupNamePriority.delete(id);
+    }
+  }
+
+  function groupNameReason(id) {
+    // 群名为什么没出来：没白名单 / 群已注销 / 超时。展示成 tooltip，不占版面
+    return store.groupNameReasons[id] || "";
   }
 
   function groupLabel(id) {
@@ -919,7 +997,9 @@
     adopt,
     applyIssues,
     needGroupNames,
+    preferGroupName,
     groupLabel,
+    groupNameReason,
     fmtUptime,
     fmtClock,
     fmtAgo,

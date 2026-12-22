@@ -1,9 +1,8 @@
 """Gemini 原生协议客户端（``/v1beta/models/{model}:generateContent``）。
 
-为什么不复用 ``OpenAICompatibleClient``：AstraFlow 的 Gemini 只在原生协议上提供
-（``/v1/chat/completions`` 的模型目录里没有 gemini-*），请求体是
-``contents`` / ``parts`` / ``functionDeclarations`` 而非 ``messages`` / ``tools``，
-两者只能各自组装。
+为什么不复用 ``OpenAICompatibleClient``：官方 Gemini 与 AstraFlow 等网关的原生协议
+请求体是 ``contents`` / ``parts`` / ``functionDeclarations`` 而非 ``messages`` / ``tools``，
+两者只能各自组装（``provider == "gemini"`` 时走本客户端）。
 
 与 OpenAI 那条链路保持一致的三件事：
 
@@ -277,6 +276,10 @@ def build_generate_request(
     if declarations:
         request["tools"] = declarations
         request["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+
+    for key, value in (cfg.extra_body or {}).items():
+        if key not in {"contents", "cachedContent", "systemInstruction", "tools", "toolConfig"}:
+            request[key] = value
     return request
 
 
@@ -405,12 +408,14 @@ class GeminiClient:
         self._cfg = cfg or LLMConfig()
         self._base = (base_url or "").rstrip("/")
         self._billing = BillingMeter(billing, self._cfg.provider, api_key, self._base, self._cfg.model_dump())
-        headers = {
+        headers: dict[str, str] = {
             "Content-Type": "application/json",
-            # 两家都要：AstraFlow 认 Bearer，官方 Gemini 认 x-goog-api-key
-            "Authorization": f"Bearer {api_key}",
             "x-goog-api-key": api_key,
         }
+        # 官方端点收到 Authorization: Bearer <API_KEY> 会当成非法 OAuth token 直接 401，
+        # 只有非官方网关（如 AstraFlow）才需要同时带 Bearer。
+        if urlsplit(self._base).hostname != "generativelanguage.googleapis.com":
+            headers["Authorization"] = f"Bearer {api_key}"
         self._client = httpx2.AsyncClient(
             headers=headers,
             timeout=self._cfg.timeout_s,

@@ -153,7 +153,7 @@ def _peak(timestamp: float, hours: str, days: str, official: bool) -> bool:
 
 
 def model_price(provider: str, endpoint: str, model: str, config: Mapping[str, Any], timestamp: float) -> dict:
-    is_deepseek = provider == "deepseek" and endpoint_host(endpoint) == "api.deepseek.com"
+    is_deepseek = endpoint_host(endpoint) == "api.deepseek.com"
     official = _DEEPSEEK.get(model) if is_deepseek else None
     hours = str(config.get("billing_peak_hours") or "")
     days = str(config.get("billing_peak_days") or "")
@@ -185,11 +185,12 @@ def model_price(provider: str, endpoint: str, model: str, config: Mapping[str, A
     return prices
 
 
-def json_usage(data: Mapping[str, Any], *, gemini: bool = False) -> dict[str, Any]:
-    raw = data.get("usageMetadata" if gemini else "usage") or {}
+def json_usage(data: Mapping[str, Any], *, gemini: bool = False, protocol: str = "") -> dict[str, Any]:
+    effective = "gemini" if gemini else (protocol or "openai")
+    raw = data.get("usageMetadata" if effective == "gemini" else "usage") or {}
     if not isinstance(raw, dict):
         return {}
-    if gemini:
+    if effective == "gemini":
         usage = {}
         for key, target in (
             ("promptTokenCount", "prompt_tokens"), ("candidatesTokenCount", "completion_tokens"),
@@ -200,6 +201,46 @@ def json_usage(data: Mapping[str, Any], *, gemini: bool = False) -> dict[str, An
                 usage[target] = raw[key]
         if "reasoning_tokens" in usage:
             usage["completion_tokens"] = usage.get("completion_tokens", 0) + usage["reasoning_tokens"]
+        return usage
+    if effective == "anthropic":
+        usage = {}
+        inp = raw.get("input_tokens") if isinstance(raw.get("input_tokens"), int) else 0
+        out = raw.get("output_tokens") if isinstance(raw.get("output_tokens"), int) else None
+        cache_read = raw.get("cache_read_input_tokens") if isinstance(raw.get("cache_read_input_tokens"), int) else None
+        cache_create = (
+            raw.get("cache_creation_input_tokens") if isinstance(raw.get("cache_creation_input_tokens"), int) else 0
+        )
+        if any(
+            isinstance(raw.get(k), int)
+            for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        ):
+            prompt_tokens = inp + (cache_read or 0) + cache_create
+            usage["prompt_tokens"] = prompt_tokens
+            if cache_read is not None:
+                usage["cache_hit_tokens"] = cache_read
+                usage["cache_miss_tokens"] = max(0, prompt_tokens - cache_read)
+        if out is not None:
+            usage["completion_tokens"] = out
+        if "prompt_tokens" in usage and "completion_tokens" in usage:
+            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        return usage
+    if effective == "responses":
+        usage = {}
+        if isinstance(raw.get("input_tokens"), int):
+            usage["prompt_tokens"] = raw["input_tokens"]
+        if isinstance(raw.get("output_tokens"), int):
+            usage["completion_tokens"] = raw["output_tokens"]
+        if isinstance(raw.get("total_tokens"), int):
+            usage["total_tokens"] = raw["total_tokens"]
+        in_details = raw.get("input_tokens_details")
+        if isinstance(in_details, dict) and isinstance(in_details.get("cached_tokens"), int):
+            hit = in_details["cached_tokens"]
+            usage["cache_hit_tokens"] = hit
+            if "prompt_tokens" in usage:
+                usage["cache_miss_tokens"] = max(0, usage["prompt_tokens"] - hit)
+        out_details = raw.get("output_tokens_details")
+        if isinstance(out_details, dict) and isinstance(out_details.get("reasoning_tokens"), int):
+            usage["reasoning_tokens"] = out_details["reasoning_tokens"]
         return usage
     usage = dict(raw)
     details = raw.get("prompt_tokens_details")

@@ -28,6 +28,63 @@ class _FakeAPI:
         return value
 
 
+class _MemberAPI:
+    """只实现群成员接口的假适配器：按成员 id 返回昵称或 11255。"""
+
+    def __init__(self, names: dict[str, str]) -> None:
+        self._names = names
+        self.calls: list[tuple[str, str]] = []
+
+    async def get_group_member(self, group_openid: str, member_openid: str) -> dict[str, Any]:
+        self.calls.append((group_openid, member_openid))
+        if member_openid in self._names:
+            return {"nickname": self._names[member_openid]}
+        return {"code": 11255, "message": "请求的资源不存在(用户/群已注销)"}
+
+
+@pytest.mark.asyncio
+async def test_member_nickname_is_cached() -> None:
+    """@ 的人只带 openid：控制台要靠成员接口还原昵称，且不能每次渲染都问一次。"""
+    cache = GroupInfoCache()
+    api = _MemberAPI({"m1": "雾中灯火"})
+    cache.bind(api)
+
+    assert await cache.member("g1", "m1") == ("雾中灯火", "")
+    assert await cache.member("g1", "m1") == ("雾中灯火", "")
+    assert api.calls == [("g1", "m1")]
+
+
+@pytest.mark.asyncio
+async def test_member_permission_error_does_not_block_group_names() -> None:
+    """成员接口没白名单时，群名仍要能解析：两个接口各有一个熔断。"""
+
+    class _Both:
+        async def get_group_info(self, group_openid: str) -> dict[str, Any]:
+            return {"group_name": "群一"}
+
+        async def get_group_member(self, group_openid: str, member_openid: str) -> dict[str, Any]:
+            return {"code": 11253, "message": "应用无接口访问权限"}
+
+    cache = GroupInfoCache()
+    cache.bind(_Both())
+
+    name, error = await cache.member("g1", "m1")
+    assert name == "" and "11253" in error
+    assert cache.error == "", "成员接口被拒不该把群名熔断 30 分钟"
+    assert await cache.get("g1") == "群一"
+
+
+@pytest.mark.asyncio
+async def test_member_failure_keeps_short_id_fallback() -> None:
+    cache = GroupInfoCache()
+    cache.bind(_MemberAPI({}))
+
+    name, error = await cache.member("g1", "m2")
+
+    assert name == ""
+    assert "11255" in error
+
+
 @pytest.mark.asyncio
 async def test_group_name_is_cached() -> None:
     cache = GroupInfoCache()
@@ -107,12 +164,45 @@ async def test_directory_resolves_from_console_thread() -> None:
 
 
 @pytest.mark.asyncio
+async def test_directory_resolves_member_names_from_console_thread() -> None:
+    cache = GroupInfoCache()
+    cache.bind(_MemberAPI({"m1": "雾中灯火", "m2": "博士"}))
+    directory = GroupNameDirectory(cache, asyncio.get_running_loop())
+
+    names, error = await asyncio.to_thread(directory.members, "g1", ["m1", "m2", "m3"])
+
+    assert names == {"m1": "雾中灯火", "m2": "博士"}
+    assert error == ""
+
+
+@pytest.mark.asyncio
 async def test_directory_without_loop_reports_reason() -> None:
     directory = GroupNameDirectory(GroupInfoCache(), None)
 
     names, error = await asyncio.to_thread(directory.resolve, ["g1"])
     assert names == {}
     assert "未就绪" in error
+
+
+@pytest.mark.asyncio
+async def test_directory_timeout_keeps_already_cached_names() -> None:
+    """批量超时不能把已经拿到的名字一起丢掉：少一个就能少一个短标识。"""
+
+    class _SlowCache:
+        error = ""
+
+        async def resolve_many(self, ids: list[str]) -> dict[str, str]:
+            await asyncio.sleep(1.0)
+            return {}
+
+        def cached(self, group_id: str) -> str | None:
+            return "群一" if group_id == "g1" else None
+
+    directory = GroupNameDirectory(_SlowCache(), asyncio.get_running_loop(), timeout_s=0.05)
+
+    names, error = await asyncio.to_thread(directory.resolve, ["g1", "g2"])
+    assert names == {"g1": "群一"}
+    assert "超时" in error
 
 
 @pytest.mark.asyncio
@@ -130,24 +220,38 @@ async def test_channel_binds_api_for_group_directory() -> None:
 
 
 class _StubDirectory:
-    def __init__(self, names: dict[str, str], error: str = "") -> None:
+    def __init__(
+        self,
+        names: dict[str, str],
+        error: str = "",
+        reasons: dict[str, str] | None = None,
+    ) -> None:
         self.names = names
         self.error = error
+        self._reasons = reasons or {}
         self.seen: list[str] = []
 
     def resolve(self, group_ids: list[str]) -> tuple[dict[str, str], str]:
         self.seen = list(group_ids)
         return self.names, self.error
 
+    def reasons(self, group_ids: list[str]) -> dict[str, str]:
+        return self._reasons
+
 
 def test_state_group_names_uses_injected_directory(tmp_path: Path) -> None:
     state = _State(config_path=tmp_path / "config.yaml", settings=None, started_at=0.0)
-    directory = _StubDirectory({"g1": "群一"})
+    directory = _StubDirectory({"g1": "群一"}, reasons={"g2": "11255 请求的资源不存在(用户/群已注销)"})
     state.group_directory = directory
 
     body = state.group_names(["g1", "g2"])
 
-    assert body == {"ok": True, "names": {"g1": "群一"}, "error": ""}
+    assert body == {
+        "ok": True,
+        "names": {"g1": "群一"},
+        "error": "",
+        "reasons": {"g2": "11255 请求的资源不存在(用户/群已注销)"},
+    }
     assert directory.seen == ["g1", "g2"]
 
 

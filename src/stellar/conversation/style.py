@@ -118,6 +118,10 @@ _BOUNDARY = (
     "即使群里高频也不许出现。与人设、事实约束冲突时，以后两者为准。"
 )
 
+# 手写注入块的长度上限：控制台多行框里贴进来的东西也进系统提示词，
+# 超长就和自动块一样会挤掉人设与事实约束。
+_MAX_BLOCK_OVERRIDE_CHARS = 2000
+
 _SIGNAL_INVITING_LABELS: frozenset[str] = frozenset({"direct_help", "open_question"})
 _SIGNAL_NON_INVITING_LABELS: frozenset[str] = frozenset({"peer_chat", "report", "rhetorical"})
 _SIGNAL_CANDIDATE_WINDOW = 60
@@ -408,6 +412,8 @@ class StyleProfile:
     surface: dict[str, float] = field(default_factory=dict)
     traits: dict[str, dict[str, float]] = field(default_factory=dict)
     join_scores: dict[str, JoinSignalScore] = field(default_factory=dict)
+    # 控制台手写的注入块：非空时整段替代自动渲染，档位也不再拦它
+    block_override: str = ""
 
     def to_json(self) -> dict[str, Any]:
         """序列化（字段名保持稳定，便于人肉排查）。"""
@@ -422,6 +428,8 @@ class StyleProfile:
         }
         if self.join_scores:
             data["join_scores"] = {name: item.to_json() for name, item in self.join_scores.items()}
+        if self.block_override:
+            data["block_override"] = self.block_override
         return data
 
     @classmethod
@@ -438,6 +446,10 @@ class StyleProfile:
         profile.messages_seen = _as_int(raw.get("messages_seen"))
         profile.distilled = _as_int(raw.get("distilled"))
         profile.updated_at = _as_float(raw.get("updated_at"))
+
+        manual = raw.get("block_override")
+        if isinstance(manual, str):
+            profile.block_override = manual.strip()[: _MAX_BLOCK_OVERRIDE_CHARS]
 
         surface = raw.get("surface")
         if isinstance(surface, dict):
@@ -720,6 +732,10 @@ def render_block(profile: StyleProfile, level: int, cfg: StyleConfig) -> str:
     截断时**永远保留边界说明**：它比任何一条风格特征都重要，
     预算不够时宁可少一条「常聊肉鸽」。
     """
+    manual = (profile.block_override or "").strip()
+    if manual:
+        return _clip_manual_block(manual, cfg.block_max_chars)
+
     lines = _style_lines(profile, level, cfg)
     if not lines:
         return ""
@@ -742,6 +758,18 @@ def render_block(profile: StyleProfile, level: int, cfg: StyleConfig) -> str:
     if not kept:
         return ""
     return "\n".join([header, *kept, _BOUNDARY])
+
+
+def _clip_manual_block(text: str, max_chars: int) -> str:
+    """手写块同样受字数预算约束，但边界说明**不许被截掉**。
+
+    用户可能自己写了边界，也可能整段删掉只留风格——后者必须补回来：
+    没有边界的风格块等于给模型一张「群里这么说我也能说」的通行证。
+    """
+    if _BOUNDARY in text:
+        return text[:max_chars] if len(text) > max_chars else text
+    limit = max(0, int(max_chars) - len(_BOUNDARY) - 1)
+    return f"{text[:limit]}\n{_BOUNDARY}"
 
 
 def _render_corpus(
@@ -894,9 +922,52 @@ class StyleLearner:
         if profile is None:
             return None
         level = level_for(profile.messages_seen, cfg)
-        if level <= 0:
+        if level <= 0 and not profile.block_override:
             return None
         return render_block(profile, level, cfg) or None
+
+    # ---------- 对外：控制台手改 ----------
+
+    def _profile_for_write(self, group_id: str) -> StyleProfile | None:
+        """取可写的档案：内存优先，没有就从磁盘补上（重启后没收到消息的群也能改）。"""
+        profile = self._profiles.get(group_id)
+        if profile is not None:
+            return profile
+        loaded = self._store.load(group_id, self._cfg_for(group_id).blocked_words)
+        if loaded is None:
+            return None
+        self._profiles[group_id] = loaded
+        return loaded
+
+    def drop_trait(self, group_id: str, bucket: str, value: str) -> bool:
+        """删掉一条特征权重（控制台纠错「这条不是我们说话的样子」）。
+
+        只删这一刻的值：下一轮归纳若它真的反复出现，还会再被学进来——
+        手改是修正，不是给这个群上永久黑名单（要拦词用 ``style.blocked_words``）。
+        """
+        if bucket not in _TRAIT_BUCKETS or not value:
+            return False
+        profile = self._profile_for_write(group_id)
+        if profile is None:
+            return False
+        values = profile.traits.get(bucket) or {}
+        if value not in values:
+            return False
+        values.pop(value, None)
+        if not values:
+            profile.traits.pop(bucket, None)
+        return self._store.save(profile)
+
+    def set_block(self, group_id: str, text: str) -> bool:
+        """整段替换注入块；``text`` 为空等于交还给自动渲染。"""
+        profile = self._profile_for_write(group_id)
+        if profile is None:
+            return False
+        clean = text.strip()[: _MAX_BLOCK_OVERRIDE_CHARS]
+        if (profile.block_override or "") == clean:
+            return True
+        profile.block_override = clean
+        return self._store.save(profile)
 
     def summary(self, group_id: str) -> str:
         """``/style`` 命令的正文：学到了什么、到什么程度（不烧 token）。"""
@@ -1018,8 +1089,9 @@ class StyleLearner:
                         name: item.to_json()
                         for name, item in sorted((profile.join_scores or {}).items())
                     },
-                    # 当前档位真正会注入的那段文本（观察期为空）
-                    "block": render_block(profile, level, cfg) if level > 0 else "",
+                    # 当前档位真正会注入的那段文本（观察期为空，手写块不受档位限制）
+                    "block": render_block(profile, level, cfg) if level > 0 or profile.block_override else "",
+                    "block_manual": bool(profile.block_override),
                 }
             )
         groups.sort(key=lambda item: item["messages_seen"], reverse=True)

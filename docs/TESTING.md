@@ -52,6 +52,8 @@
 | 思考档位与请求体 | `CONFIGURATION.md` §思考档位 | `test_thinking.py`、`test_llm_request.py` |
 | LLM 重试 | `CONFIGURATION.md` §llm | `test_llm_retry.py` |
 | Gemini 原生协议 | `UPSTREAM.md` §Gemini 原生协议 | `test_gemini.py` |
+| Anthropic Messages 协议 | `UPSTREAM.md` §Anthropic Messages 协议 | `test_anthropic.py` |
+| OpenAI Responses 协议 | `UPSTREAM.md` §OpenAI Responses 协议 | `test_responses.py` |
 | Gemini 显式缓存（记账 / 续期 / 降级） | `CACHING.md` | `test_gemini_cache.py` |
 | 回复分条 | `BEHAVIOR.md` §6 | `test_reply.py` |
 | 回复里的图片链接 | `BEHAVIOR.md` §9 | `test_reply_images.py` |
@@ -65,14 +67,18 @@
 | 群记忆 | `BEHAVIOR.md` §13 | `test_groupkb.py` |
 | 表情包 | `STICKER.md` | `test_stickers.py`、`test_sticker_collect.py`、`test_sticker_dedup.py`、`test_sticker_learn.py`、`test_sticker_send.py`、`test_sticker_pipeline.py` |
 | 联网搜索 | `BEHAVIOR.md` §12 | `test_websearch.py` |
+| 视频理解 | `VIDEO.md` | `test_video.py` |
 | API 费用账本 | `OPERATIONS.md` §费用 | `test_billing.py` |
 | 回复记录 | `OPERATIONS.md` §配置控制台 | `test_journal.py` |
 | HTTP 报文采集（URL / 状态 / 头 / 体、打码与截断） | `ARCHITECTURE.md` §核心契约 | `test_wire.py` |
 | 控制台 | `OPERATIONS.md` §配置控制台、`CONFIGURATION.md` §控制台前端 | `test_webui.py` |
+| 运行日志页（内存环 / 文件尾读 / 过滤） | `OPERATIONS.md` §排障 | `test_webui.py`、`test_logging.py` |
+| 控制台前端资源 | `CONFIGURATION.md` §控制台前端 | `test_webui_assets.py` |
 | 群内状态探测与主动消息 | `BEHAVIOR.md` §6 | `test_group_state.py` |
 | 群名称 / 群档案 / 在群状态 | `OPERATIONS.md` §配置控制台 | `test_groupinfo.py` |
+| 群聊聊天记录（环形缓冲 / 分页 / 归档 / 通道抄录） | `OPERATIONS.md` §配置控制台 | `test_chatlog.py` |
 | 框架胶水层 | `UPSTREAM.md` | `test_qq_glue.py` |
-| 日志格式 | — | `test_logging.py` |
+| 日志格式、框架重复输出去重、内存日志环 | `OPERATIONS.md` §排障 | `test_logging.py` |
 
 `test_qq_glue.py` 是唯一 import `amiyabot` 的测试文件。这张表必须登记 `tests/` 下的每一个用例文件，
 `test_doc_hygiene.py` 守着这一点。

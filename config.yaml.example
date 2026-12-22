@@ -14,6 +14,7 @@
 #   改 QQ 机器人凭据 ........... secrets
 #   改知识库地址 ............... mcp
 #   开联网搜索 ................. web
+#   开视频理解 ............... video
 #   开语音 ..................... tts
 #   它什么时候该说话 ........... bot / ambient
 #   回复太长 / 要按钮 .......... reply
@@ -26,6 +27,7 @@
 
 # ----------------------------------------------------------------------------
 # 1. QQ 机器人凭据（必填 appid + client_secret）
+#    单账号直接填下面三项；多账号用 accounts 列表（非空时以上面三项为主账号回退）
 # ----------------------------------------------------------------------------
 secrets:
   # QQ 开放平台 -> 机器人 -> 开发设置 中获取
@@ -34,6 +36,19 @@ secrets:
   qq_client_secret: ""
   # 群机器人 v2 用 appid + client_secret 换 access_token；本项仅频道老协议使用，留空即可
   qq_token: ""
+  # 多机器人账号：每个账号各起一个连接；id 用于控制台切换、回复记录账号列与群归属。
+  # 配置非空后生效，上面三项可删；id 留空默认取 qq_appid，name 留空默认同 id。
+  # accounts:
+  #   - id: amiya
+  #     name: 阿米娅
+  #     qq_appid: ""
+  #     qq_client_secret: ""
+  #     qq_token: ""
+  #   - id: kaltsit
+  #     name: 凯尔希
+  #     qq_appid: ""
+  #     qq_client_secret: ""
+  #     qq_token: ""
 
 # ----------------------------------------------------------------------------
 # 2. 默认模型（必填 api_key + model）
@@ -49,20 +64,18 @@ llm:
   billing_offpeak_output: null
   billing_peak_hours: ""
   billing_peak_days: ""
-  # 提供商：deepseek / gemini / doubao / openai / astraflow_gemini。
-  # 一个开关决定三件事：
+  # 协议：openai / anthropic / responses / gemini。
+  # 一个开关决定两件事：
   #   1. 默认端点（base_url 留空时生效）
-  #   2. thinking 字段发不发（DeepSeek / 豆包发；Gemini / OpenAI 不认，发了 400）
-  #   3. reasoning_effort 的合法值（Gemini 无 max；豆包全档；OpenAI 只有 low/medium/high）
-  # astraflow_gemini 是唯一走 Gemini 原生协议（/v1beta generateContent）的一项：
-  # 端点要写到 /v1beta，思考落到 generationConfig.thinkingConfig.thinkingBudget。
-  provider: deepseek
+  #   2. 请求体组装与响应解析方式（Chat Completions / Messages / Responses / generateContent）
+  # 旧写法（deepseek / doubao / astraflow_gemini）读取时会自动折成对应协议与默认端点。
+  provider: openai
 
   # —— 账号与模型 ——
   api_key: ""
-  # 端点：留空 = 用上面 provider 的默认地址（换厂商不用改这里）。
-  # 只有走自建网关 / 私有化部署时才填。DeepSeek 官方地址必须带 /v1 后缀；
-  # astraflow_gemini 必须带 /v1beta（代码会在后面拼 /models/{model}:generateContent）。
+  # 端点：留空 = 用上面 provider 的默认地址（换厂商填对应协议端点即可）。
+  # OpenAI / Responses 兼容地址通常带 /v1 后缀，Anthropic 带 /v1（自动拼 /messages），
+  # Gemini 必须带 /v1beta（代码会在后面拼 /models/{model}:generateContent）。
   base_url: ""
   # 必须支持 function calling（tools / tool_calls）
   model: ""
@@ -87,10 +100,10 @@ llm:
   retry_base_s: 0.5
 
   # —— 思考档位 ——
-  # 思考开关：enabled / disabled；留空 = 不传，跟随服务端（DeepSeek 默认开）。
+  # 思考开关：enabled / disabled；留空 = 不传，跟随服务端。
   # 提示词遵循度不够时（比如该给按钮却只用文字反问），设 enabled + reasoning_effort: high 再试。
-  # ⚠️ 开启后 temperature 会被服务端忽略（DeepSeek 思考模式的既定行为）；
-  #    带 tools 的请求必须回传每轮 reasoning_content，本项目已自动回传。
+  # ⚠️ DeepSeek 等兼容厂商要求在 extra_body 里显式写 thinking 字段，
+  #    且带 tools 的请求必须回传每轮 reasoning_content（本项目已自动回传）。
   thinking: ""
   # 思考强度：low / high / max。
   # 别名 minimal/medium/xhigh/ultra 会按官方映射表归一（→ low/high/high/max），可直接写。
@@ -148,14 +161,15 @@ profiles:
   #   - id: "p1"
   #     name: "便宜模型"
   #     llm:
-  #       provider: deepseek
+  #       provider: openai
+  #       base_url: "https://api.deepseek.com/v1"
   #       api_key: ""              # 留空复用顶层 key
   #       model: "deepseek-chat"
   #       temperature: 0.7
   #   - id: "p3"
-  #     name: "AstraFlow"
+  #     name: "Gemini 主力"
   #     llm:
-  #       provider: astraflow_gemini
+  #       provider: gemini
   #       model: "gemini-3.8-flash"
   #       cache: true              # 复用稳定提示词前缀（需 4096 token 起，与工具互斥）
   #       cache_ttl_s: 3600
@@ -248,6 +262,30 @@ web:
   # 缓存条目上限（LRU）
   cache_max_entries: 32
   # 与 mcp / images 一致：默认直连，不被环境代理劫持
+  use_env_proxy: false
+
+# ----------------------------------------------------------------------------
+# 4.1 视频理解（B 站链接/卡片与 QQ 直发视频；留空沿用当前会话模型，非音视频模型可指定预设 id）
+# ----------------------------------------------------------------------------
+video:
+  enabled: true
+  # 指定视频理解专用的模型预设 id（profiles.items[].id，需支持音视频）；留空则沿用当前会话模型
+  profile: ""
+  # 视频档的时长上限（秒），超出退回音频档
+  max_duration_s: 600
+  # 请求体/inline 上限约 20MB，除以 4/3 base64 膨胀并留 JSON 与 wire 内存余量
+  inline_max_bytes: 14000000
+  # 音频档素材上限，超出退回抽帧档
+  audio_max_bytes: 8000000
+  # 每轮最多解析几个视频（防止反复重跑）
+  max_per_turn: 1
+  # 单次总预算（下载 + 模型调用共享截止时间），应小于 agent.total_timeout_s
+  timeout_s: 60
+  # 摘要缓存有效期（秒，0 = 关闭）
+  cache_ttl_s: 604800
+  # 缓存条目上限（LRU）
+  cache_max_entries: 50
+  # 默认直连，不被环境代理劫持
   use_env_proxy: false
 
 # ----------------------------------------------------------------------------
@@ -716,6 +754,11 @@ webui:
   # 归档文件：JSONL 追加写，超过 8MB 自动轮转；留空 = 只存内存，重启即丢。
   # 容器里 data/ 是挂载卷，换容器后仍能翻到上一次运行的记录。
   record_file: "data/reply-log.jsonl"
+  # 聊天记录（控制台「群聊管理 → 聊天记录」）：每个群在内存里保留最近多少条，0 = 不记录。
+  # 记的是群里的原话（用户消息 + 机器人回复），同样只给本机看。
+  chat_capacity: 300
+  # 聊天记录归档：JSONL 追加写，按大小轮转；留空 = 只存内存，重启即丢。
+  chat_file: "data/chat-log.jsonl"
 
 # ----------------------------------------------------------------------------
 # 18. 表情包（全局共享图集，按群积累使用偏好）

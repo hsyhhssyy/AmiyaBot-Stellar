@@ -759,3 +759,95 @@ def test_messages_seen_caches_misses_and_disk_loads(work_dir: Path, monkeypatch:
     assert learner.messages_seen("g-miss") == 0
     assert learner.messages_seen("g-miss") == 0
     assert load_calls == 3  # reset 后仅第一次 miss 读盘，第二次走缓存
+
+
+# ---------------------------------------------------------------------------
+# 控制台手改：删一条特征 / 手写注入块
+# ---------------------------------------------------------------------------
+
+
+async def test_drop_trait_removes_one_value_and_persists(work_dir: Path) -> None:
+    """删掉的那条权重从内存与磁盘一起消失，同一个桶里其它特征不动。"""
+    llm = StubDistiller([_traits(fillers=["绷不住了", "草"])])
+    learner = _learner(_cfg(), llm, work_dir)
+    await _rounds(learner, 2)
+
+    before = {item["value"] for item in learner.snapshot()["groups"][0]["traits"]["fillers"]}
+    assert {"绷不住了", "草"} <= before
+
+    assert learner.drop_trait(GROUP, "fillers", "绷不住了") is True
+
+    after = {item["value"] for item in learner.snapshot()["groups"][0]["traits"]["fillers"]}
+    assert "绷不住了" not in after
+    assert "草" in after, "删一条不能顺手清掉同桶的其它特征"
+
+    loaded = StyleStore(work_dir).load(GROUP, [])
+    assert loaded is not None
+    assert "绷不住了" not in loaded.traits.get("fillers", {}), "手改必须落盘，重启后不能复活"
+
+
+def test_drop_trait_without_profile_or_known_value_is_false() -> None:
+    """没有档案、桶名不认识、值不存在时都老实返回 False，让控制台说「没删掉」。"""
+    learner = _learner(_cfg())
+    assert learner.drop_trait(GROUP, "fillers", "佬") is False
+    assert learner.drop_trait(GROUP, "bogus", "佬") is False
+    assert learner.drop_trait(GROUP, "", "佬") is False
+
+
+async def test_drop_trait_unknown_value_keeps_profile() -> None:
+    """要删的值不在表里：不动档案，也不报错。"""
+    learner = _learner(_cfg(), StubDistiller([_traits(fillers=["草"])]))
+    await _rounds(learner, 2)
+    assert learner.drop_trait(GROUP, "fillers", "没学过") is False
+    assert learner.snapshot()["groups"][0]["traits"]["fillers"][0]["value"] == "草"
+
+
+async def test_manual_block_replaces_render_and_keeps_boundary() -> None:
+    """手写块整段替代自动渲染：自动块里的特征不再出现，边界说明必须补回来。"""
+    llm = StubDistiller([_traits(fillers=["绷不住了"]), _traits(fillers=["绷不住了"])])
+    learner = _learner(_cfg(), llm)
+    await _rounds(learner, 2)
+    assert "绷不住了" in (learner.block(GROUP) or "")
+
+    assert learner.set_block(GROUP, "这个群说话像打电报，一句一顿。") is True
+
+    block = learner.block(GROUP) or ""
+    assert block.startswith("这个群说话像打电报")
+    assert "绷不住了" not in block, "手写块接管后自动渲染不再参与"
+    assert "禁止模仿" in block, "手写块也要带边界，否则等于给了照说的授权"
+    assert learner.snapshot()["groups"][0]["block_manual"] is True
+
+
+async def test_manual_block_ignores_observation_period() -> None:
+    """观察期本来是「先听懂再说话」，但手写块是用户显式要的，档位不再拦它。"""
+    learner = _learner(_cfg(min_messages=10), StubDistiller([_traits(fillers=["佬"])]))
+    await _feed(learner, 4)
+    await learner.drain()
+    assert learner.block(GROUP) is None
+
+    assert learner.set_block(GROUP, "少说话，一句说完。") is True
+    assert "少说话" in (learner.block(GROUP) or "")
+
+
+async def test_manual_block_cleared_by_empty_text(work_dir: Path) -> None:
+    """存空串等于交还给自动归纳，磁盘上也不再留手写块。"""
+    learner = _learner(_cfg(), StubDistiller([_traits(fillers=["草"])]), work_dir)
+    await _rounds(learner, 2)
+    assert learner.set_block(GROUP, "短句。") is True
+
+    assert learner.set_block(GROUP, "   ") is True
+    loaded = StyleStore(work_dir).load(GROUP, [])
+    assert loaded is not None
+    assert loaded.block_override == ""
+    assert "禁止模仿" in (learner.block(GROUP) or ""), "交还后仍是自动块"
+
+
+def test_manual_block_is_clipped_but_boundary_survives() -> None:
+    """手写块同样受字数预算约束，但截断不能把边界说明一起截掉。"""
+    from stellar.conversation.style import StyleProfile
+
+    profile = StyleProfile(group_id="g", messages_seen=100, block_override="啰" * 400)
+    out = render_block(profile, 2, _cfg(block_max_chars=200))
+    assert len(out) <= 200
+    assert "禁止模仿" in out
+    assert out.count("啰") < 400

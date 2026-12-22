@@ -2,7 +2,8 @@
 
 页面分为**控制台**（运行状态与回复统计）、**系统配置**与**模型配置**（改 ``config.yaml``）、
 **群聊管理**（群档案、模型组合、按群接话覆盖，以及两份学习档案的按群视图）、
-**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）与
+**回复记录**（每次回复的完整链路，数据来自 :class:`ReplyJournal`）、
+**运行日志**（内存日志环与日志文件尾部，见 :mod:`stellar.webui.logs_api`）与
 **表情包**（库、学习队列与批量操作，数据来自 :class:`StickerSource`）。
 写配置那部分的约束：
 
@@ -12,8 +13,9 @@
    ``config.yaml`` 里那些「为什么是这个数」的注释一行都不能少。
 3. **默认不可裸奔**：只监听得懂的口令或环回地址；非环回地址没有口令时，
    ``loader`` 直接拒绝启动，而不是等到被人改掉凭据才发现。
-4. **唯一出站请求**是「测试连接」：发一次最小补全，走标准库 ``urllib``，
-   并按代理开关显式决定走不走代理（见 :mod:`stellar.webui.probe`）。
+4. **出站请求只有两类**：配置页的「测试连接」（发一次最小补全，见
+   :mod:`stellar.webui.probe`）与群聊图片代理（只允许 QQ 图床域名，见
+   :mod:`stellar.webui.chat_image`）。两者都走标准库 ``urllib``。
 """
 
 from __future__ import annotations
@@ -49,9 +51,12 @@ from stellar.config.models import (
     ServerConfig,
     WebUIConfig,
 )
+from stellar.core.accounts import AccountGroupMap
 from stellar.core.billing import BillingStore, day_of
+from stellar.core.chatlog import ChatLog
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger
+from stellar.webui.chat_image import fetch_image
 from stellar.webui.groups_api import (
     _ambient_from_raw as _ambient_from_raw,
 )
@@ -63,6 +68,9 @@ from stellar.webui.groups_api import (
 )
 from stellar.webui.groups_api import (
     _overridable_dump as _overridable_dump,
+)
+from stellar.webui.logs_api import (
+    _LogsStateMixin,
 )
 from stellar.webui.probe import chat_probe as chat_probe
 from stellar.webui.profiles_api import (
@@ -153,9 +161,12 @@ _POST_ROUTES = (
     "/api/groups/self-tune/reset",
     "/api/groups/delete",
     "/api/groups/blocked",
+    "/api/groups/chat/clear",
     "/api/records/clear",
     "/api/kb/reset",
     "/api/style/reset",
+    "/api/style/trait/delete",
+    "/api/style/block",
     "/api/tts/voices/create",
     "/api/tts/voices/delete",
     "/api/stickers/import",
@@ -189,7 +200,7 @@ secrets:
   qq_client_secret: ""
 
 llm:
-  provider: deepseek
+  provider: openai
   api_key: ""
   model: ""
 
@@ -198,6 +209,67 @@ mcp:
     - name: amiya
       url: ""
 """
+
+
+def _mask_accounts(value: Any) -> list[dict[str, Any]]:
+    """账号列表的展示副本：密钥位清空，界面编辑时留空表示沿用原值（明文不出接口）。"""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        entry = {key: val for key, val in item.items() if key not in ("qq_client_secret", "qq_token")}
+        entry["qq_client_secret"] = ""
+        entry["qq_token"] = ""
+        out.append(entry)
+    return out
+
+
+def _restore_account_secrets(raw: dict[str, Any], changes: dict[str, Any]) -> None:
+    """把提交的 accounts 里留空的密钥补回当前文件里的旧值（按 id 或 appid 对齐）。"""
+    secrets_block = changes.get("secrets")
+    if not isinstance(secrets_block, dict) or "accounts" not in secrets_block:
+        return
+    incoming = secrets_block.get("accounts")
+    if not isinstance(incoming, list):
+        return
+    existing_block = raw.get("secrets") if isinstance(raw.get("secrets"), dict) else {}
+    existing_list = existing_block.get("accounts") if isinstance(existing_block.get("accounts"), list) else []
+    if not existing_list and existing_block:
+        appid = str(existing_block.get("qq_appid") or "").strip()
+        if appid or str(existing_block.get("qq_client_secret") or "").strip():
+            existing_list = [
+                {
+                    "id": appid,
+                    "qq_appid": appid,
+                    "qq_client_secret": existing_block.get("qq_client_secret") or "",
+                    "qq_token": existing_block.get("qq_token") or "",
+                }
+            ]
+    by_id: dict[str, dict[str, Any]] = {}
+    by_appid: dict[str, dict[str, Any]] = {}
+    for entry in existing_list:
+        if not isinstance(entry, dict):
+            continue
+        appid = str(entry.get("qq_appid") or "").strip()
+        ident = str(entry.get("id") or "").strip() or appid
+        if ident:
+            by_id[ident] = entry
+        if appid:
+            by_appid[appid] = entry
+    for item in incoming:
+        if not isinstance(item, dict):
+            continue
+        appid = str(item.get("qq_appid") or "").strip()
+        ident = str(item.get("id") or "").strip() or appid
+        old = by_id.get(ident) or by_appid.get(appid)
+        if old is None:
+            continue
+        if not str(item.get("qq_client_secret") or "").strip():
+            item["qq_client_secret"] = old.get("qq_client_secret") or ""
+        if not str(item.get("qq_token") or "").strip():
+            item["qq_token"] = old.get("qq_token") or ""
 
 
 def _secret_paths() -> set[str]:
@@ -430,6 +502,9 @@ class PageSource:
     reset: Callable[[str], bool] | None = None
     # 单群正文（列表不带正文的页面用；返回条目数组）
     detail: Callable[[str], list[dict[str, Any]]] | None = None
+    # 控制台手改：删一条特征 / 整段替换注入块；为 ``None`` 时页面只读
+    drop_trait: Callable[[str, str, str], bool] | None = None
+    set_block: Callable[[str, str], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -458,7 +533,7 @@ class StickerSource:
 
 
 @dataclass
-class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
+class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin, _LogsStateMixin):
     """控制台共享的可变状态（写盘用锁串行，避免两次保存互相覆盖）。"""
 
     config_path: Path
@@ -468,6 +543,8 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
     backup_dir: Path | None = None
     # 回复记录：装配根创建的同一个实例（管线写、控制台读）。None = 记录关闭。
     journal: ReplyJournal | None = None
+    # 聊天记录：与网关、回复通道共用同一个实例。None = 记录关闭或救援模式。
+    chatlog: ChatLog | None = None
     billing: BillingStore | None = None
     # 首屏的累计费用：账单按天存盘，全量扫一遍不便宜，5 秒轮询下缓存一会儿
     _billing_cache: tuple[float, dict[str, Any]] | None = None
@@ -486,6 +563,10 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
     observe_status: Callable[[str], dict[str, Any]] | None = None
     # 分群屏蔽名单：与网关、主链路共用同一个实例
     blocklist: Blocklist | None = None
+    # 群 → 机器人账号归属（群聊管理切换账号时用来分组）
+    group_accounts: AccountGroupMap | None = None
+    # 未注入持久映射时的内存回退（同进程内保存过的群仍可切账号看到）
+    _group_account_local: dict[str, str] = field(default_factory=dict)
     # 热重载：保存成功后由装配根提供的回调（内部投递回事件循环）。
     # None = 救援模式（没有运行中的组件），改动只能重启生效。
     reloader: Callable[[], dict[str, Any]] | None = None
@@ -557,6 +638,8 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
                 if path in SECRET_PATHS:
                     masks[path] = _mask(str(block[item.key] or ""))
                     values[path] = ""
+                elif path == "secrets.accounts":
+                    values[path] = _mask_accounts(block[item.key])
                 else:
                     values[path] = block[item.key]
 
@@ -590,6 +673,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
                 "count": self.journal.count() if self.journal is not None else 0,
                 "capacity": self.journal.capacity if self.journal is not None else 0,
             },
+            "accounts": self._accounts_view(),
         }
 
     def _status(self) -> dict[str, Any]:
@@ -602,6 +686,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
         return {
             "uptime_s": int(time.time() - self.started_at) if self.started_at else 0,
             "servers": servers,
+            "accounts": self._accounts_view() if settings is not None else [],
             "boot_error": self.boot_error or "",
             "config_ok": self.settings is not None,
             "pid": os.getpid(),
@@ -695,6 +780,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
         def one(key: str) -> str:
             return (params.get(key) or [""])[0].strip()
 
+        account = one("account")
         items, total = journal.summaries(
             limit=_int_param(params, "limit", 60, 1, 200),
             offset=_int_param(params, "offset", 0, 0, 100000),
@@ -703,6 +789,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
             channel=one("channel"),
             query=one("q"),
             session_key=one("session"),
+            account=account,
         )
         return {
             "ok": True,
@@ -711,6 +798,8 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
             "total": total,
             "capacity": journal.capacity,
             "file": str(journal.path) if journal.path else "",
+            "accounts": self._accounts_view(),
+            "account": account,
         }
 
     def record(self, record_id: str) -> dict[str, Any] | None:
@@ -762,6 +851,43 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"重置失败：{type(exc).__name__}"}
         _log.info(f"page reset name={name} group={target} removed={removed}")
         return HTTPStatus.OK, {"ok": True, "removed": removed, "group_id": target}
+
+    def delete_style_trait(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """删掉某群一条特征权重：控制台「这条不像我们说话」的唯一修法。"""
+        target = str(payload.get("group_id") or "").strip()
+        bucket = str(payload.get("bucket") or "").strip()
+        value = str(payload.get("value") or "").strip()
+        if not target or not bucket or not value:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少 group_id / bucket / value"}
+        source = self.sources.get("style")
+        if source is None or source.drop_trait is None:
+            return HTTPStatus.NOT_FOUND, {"ok": False, "message": "群风格页不支持编辑"}
+        try:
+            removed = bool(source.drop_trait(target, bucket, value))
+        except Exception as exc:
+            _log.warning(f"style trait drop failed group={target} err={type(exc).__name__}: {exc}")
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"删除失败：{type(exc).__name__}"}
+        _log.info(f"style trait dropped group={target} bucket={bucket} removed={removed}")
+        return HTTPStatus.OK, {"ok": True, "removed": removed, "bucket": bucket, "value": value}
+
+    def save_style_block(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """整段替换注入块；空串等于交还给自动渲染。"""
+        target = str(payload.get("group_id") or "").strip()
+        if not target:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "缺少 group_id"}
+        text = payload.get("text")
+        if text is not None and not isinstance(text, str):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "message": "text 必须是字符串"}
+        source = self.sources.get("style")
+        if source is None or source.set_block is None:
+            return HTTPStatus.NOT_FOUND, {"ok": False, "message": "群风格页不支持编辑"}
+        try:
+            saved = bool(source.set_block(target, text or ""))
+        except Exception as exc:
+            _log.warning(f"style block save failed group={target} err={type(exc).__name__}: {exc}")
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"保存失败：{type(exc).__name__}"}
+        _log.info(f"style block saved group={target} manual={bool(text)}")
+        return HTTPStatus.OK, {"ok": True, "saved": saved, "manual": bool(text)}
 
 
     def _live(self) -> dict[str, Any]:
@@ -963,6 +1089,7 @@ class _State(_GroupsStateMixin, _ProfilesStateMixin, _StickersStateMixin):
             raw = loaded if isinstance(loaded, dict) else {}
 
             changes = _unflatten(values)
+            _restore_account_secrets(raw, changes)
             sections = set(changes)
             merged = _deep_merge(raw, changes)
             if servers is not None:
@@ -1139,6 +1266,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _chat_image(self, query: dict[str, list[str]]) -> None:
+        """代理 QQ 图床的一张图：防盗链与 https 页面里的 http 链接都靠它消掉。"""
+        status, body, mime = fetch_image((query.get("url") or [""])[0])
+        if status != HTTPStatus.OK or not body:
+            self._json(status, {"ok": False, "message": "图片取不到（可能已过期，或不是 QQ 图床域名）"})
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        # 签名链接会过期，一天内通常仍有效；缓存住能省掉来回滚动时的重复拉取
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _sticker_binary(self, sticker_id: str = "", *, export: bool = False) -> None:
         source = self.state.stickers
         if source is None or (not export and not _STICKER_ID.fullmatch(sticker_id)):
@@ -1279,19 +1422,29 @@ class _Handler(BaseHTTPRequestHandler):
         elif route == "/api/profiles":
             self._json(HTTPStatus.OK, self.state.profiles_view())
         elif route == "/api/groups":
-            self._json(HTTPStatus.OK, self.state.groups_view())
+            account = (query.get("account") or [""])[0]
+            self._json(HTTPStatus.OK, self.state.groups_view(account))
         elif route == "/api/groups/detail":
             group = (query.get("group") or [""])[0]
-            status, body = self.state.group_detail(group)
+            account = (query.get("account") or [""])[0]
+            status, body = self.state.group_detail(group, account)
             self._json(status, body)
         elif route == "/api/groups/membership":
             raw_ids = (query.get("ids") or [""])[0]
+            account = (query.get("account") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:GROUP_PROBE_LIMIT]
-            self._json(HTTPStatus.OK, self.state.group_membership(ids))
+            self._json(HTTPStatus.OK, self.state.group_membership(ids, account))
+        elif route == "/api/groups/chat":
+            self._json(HTTPStatus.OK, self.state.group_chat(query))
+        elif route == "/api/groups/chat/image":
+            self._chat_image(query)
+        elif route == "/api/groups/members":
+            self._json(HTTPStatus.OK, self.state.group_members(query))
         elif route == "/api/group-names":
             raw_ids = (query.get("ids") or [""])[0]
+            account = (query.get("account") or [""])[0]
             ids = [part.strip() for part in raw_ids.split(",") if part.strip()][:50]
-            self._json(HTTPStatus.OK, self.state.group_names(ids))
+            self._json(HTTPStatus.OK, self.state.group_names(ids, account))
         elif route == "/api/dashboard":
             self._json(HTTPStatus.OK, self.state.dashboard())
         elif route == "/api/billing":
@@ -1299,6 +1452,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(status, body)
         elif route == "/api/records":
             self._json(HTTPStatus.OK, self.state.records(query))
+        elif route == "/api/logs":
+            self._json(HTTPStatus.OK, self.state.logs(query))
+        elif route == "/api/logs/entry":
+            self._json(HTTPStatus.OK, self.state.log_entry(query))
         elif route == "/api/tts/voices":
             status, body = self.state.tts_voices()
             self._json(status, body)
@@ -1380,6 +1537,10 @@ class _Handler(BaseHTTPRequestHandler):
             status, body = self.state.save_blocked(payload)
             self._json(status, body)
             return
+        if route == "/api/groups/chat/clear":
+            status, body = self.state.clear_group_chat(payload)
+            self._json(status, body)
+            return
         if route == "/api/profiles/save":
             status, body = self.state.save_profiles(payload)
             self._json(status, body)
@@ -1396,6 +1557,14 @@ class _Handler(BaseHTTPRequestHandler):
                 route.split("/")[2],
                 str(payload.get("group_id") or ""),
             )
+            self._json(status, body)
+            return
+        if route == "/api/style/trait/delete":
+            status, body = self.state.delete_style_trait(payload)
+            self._json(status, body)
+            return
+        if route == "/api/style/block":
+            status, body = self.state.save_style_block(payload)
             self._json(status, body)
             return
 
@@ -1490,6 +1659,10 @@ class ConsoleHandle:
         """注入分群配置 store：与运行期共用同一实例，写盘即生效。"""
         self.server.state.group_config = store  # type: ignore[attr-defined]
 
+    def attach_chatlog(self, log: ChatLog | None) -> None:
+        """注入聊天记录：网关与回复通道写的是同一份内存，控制台只读。"""
+        self.server.state.chatlog = log  # type: ignore[attr-defined]
+
     def attach_observe_status(self, fn: Callable[[str], dict[str, Any]]) -> None:
         """注入分群观察期状态回调：供群聊列表与详情页展示进度。"""
         self.server.state.observe_status = fn  # type: ignore[attr-defined]
@@ -1497,6 +1670,10 @@ class ConsoleHandle:
     def attach_blocklist(self, store: Blocklist) -> None:
         """注入屏蔽名单：网关与主链路用的是同一份内存。"""
         self.server.state.blocklist = store  # type: ignore[attr-defined]
+
+    def attach_group_accounts(self, store: AccountGroupMap | None) -> None:
+        """注入群归属账号映射：群聊管理按账号切换展示时读它。"""
+        self.server.state.group_accounts = store  # type: ignore[attr-defined]
 
     def attach_reload(self, reloader: Callable[[], dict[str, Any]]) -> None:
         """注入热重载回调；保存成功后同步调用，返回值原样给前端。"""

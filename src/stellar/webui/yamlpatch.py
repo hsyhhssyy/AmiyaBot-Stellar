@@ -101,7 +101,12 @@ def encode_flow_list(values: list[Any]) -> str:
     """``["a", "b"]``：Flow 序列（单行，与模板里的 names / quiet_hours 一致）。"""
     items: list[str] = []
     for value in values:
-        items.append(quote_string(value) if isinstance(value, str) else encode_scalar(value))
+        if isinstance(value, dict):
+            items.append(encode_flow_map(value))
+        elif isinstance(value, str):
+            items.append(quote_string(value))
+        else:
+            items.append(encode_scalar(value))
     return "[" + ", ".join(items) + "]"
 
 
@@ -262,7 +267,11 @@ class ConfigDocument:
             return True
 
         indent = max(2, min(_indent_of(line) for line in following if line.strip()))
-        block = [f"{' ' * indent}- {encode_string(str(item))}" for item in values]
+        block = [
+            f"{' ' * indent}- "
+            + (encode_flow_map(item) if isinstance(item, dict) else encode_string(str(item)))
+            for item in values
+        ]
         self._lines[index:block_end] = [f"  {key}:{head_comment}", *block]
         return True
 

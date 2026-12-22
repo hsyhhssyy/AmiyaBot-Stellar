@@ -206,7 +206,7 @@ class _FakeHttp:
 
 async def test_client_downgrades_when_cache_is_rejected() -> None:
     """服务端说缓存没了：清账、退回带 systemInstruction 的普通请求，而不是报错。"""
-    cfg = LLMConfig(provider="astraflow_gemini", cache=True, max_retries=0)
+    cfg = LLMConfig(provider="gemini", cache=True, max_retries=0)
     client = GeminiClient(api_key="sk-test", model="gemini-3.8-flash", base_url="https://gw.test/v1beta", cfg=cfg)
     fake = _FakeHttp(
         [
@@ -233,7 +233,7 @@ async def test_client_downgrades_when_cache_is_rejected() -> None:
 
 async def test_client_skips_cache_when_tools_present() -> None:
     """带工具的调用根本不进缓存分支：平台不允许，建了也用不上。"""
-    cfg = LLMConfig(provider="astraflow_gemini", cache=True, max_retries=0)
+    cfg = LLMConfig(provider="gemini", cache=True, max_retries=0)
     client = GeminiClient(api_key="sk-test", model="gemini-3.8-flash", base_url="https://gw.test/v1beta", cfg=cfg)
     fake = _FakeHttp([_FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})])
     client._client = fake

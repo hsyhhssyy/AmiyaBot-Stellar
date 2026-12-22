@@ -332,6 +332,9 @@ class GroupConfigStore:
     def web_for(self, group_id: str) -> Any:
         return self.section_for(group_id, "web")
 
+    def video_for(self, group_id: str) -> Any:
+        return self.section_for(group_id, "video")
+
     def tts_for(self, group_id: str) -> Any:
         return self.section_for(group_id, "tts")
 

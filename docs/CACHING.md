@@ -37,14 +37,14 @@ profiles:
   items:
     - id: "p3"
       llm:
-        provider: astraflow_gemini
+        provider: gemini
         model: "gemini-3.8-flash"
         cache: true          # 关掉时连记账文件都不碰
         cache_ttl_s: 3600    # 秒；到期前会自动续期
 ```
 
-只有 `astraflow_gemini` 认这两个字段。其他 provider 配上也不生效——它们走 OpenAI 兼容层，
-自带自动前缀缓存，没有显式缓存这一说。
+只有 `gemini` 认这两个字段。其他协议配上也不生效——OpenAI / Anthropic / Responses
+自带各自的前缀缓存机制，没有独立的 `cachedContents` 接口。
 
 ## 生命周期
 
@@ -81,7 +81,7 @@ ensure(稳定段)
 
 | 现象 | 看哪里 |
 |---|---|
-| 日志有 `cache created` 但 `cache_hit` 仍是 0 | 走的是另一个 provider（只有 `astraflow_gemini` 会填 `cachedContentTokenCount`） |
+| 日志有 `cache created` 但 `cache_hit` 仍是 0 | 走的是另一个协议或网关不回传该字段（只有 `gemini` 会读 `cachedContentTokenCount`） |
 | `cache create failed … status=400` | 稳定段不到 4096 token，或该模型不在平台的缓存支持列表里 |
 | `cache rejected, retrying without cache` | 缓存过期或被清；已自动降级，不需要人工处理 |
 | 账单里出现存储费但命中很少 | TTL 设太长而调用稀疏，把 `cache_ttl_s` 调小 |

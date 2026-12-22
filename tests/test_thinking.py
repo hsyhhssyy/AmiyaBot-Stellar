@@ -120,12 +120,12 @@ def _request(cfg: LLMConfig, effort: EffortProfile | None = None) -> dict[str, A
 
 
 def test_effort_overrides_config_in_request() -> None:
-    """按调用传入的档位要压过全局配置（两处都在时以调用为准）。"""
+    """按调用传入的档位要压过全局配置（关闭思考时不再带 reasoning_effort）。"""
     cfg = LLMConfig(thinking="enabled", reasoning_effort="high")
 
     request = _request(cfg, EffortProfile(thinking="disabled"))
 
-    assert request["extra_body"]["thinking"] == {"type": "disabled"}
+    assert "extra_body" not in request
     assert "reasoning_effort" not in request, "关闭思考时不该再带强度"
 
 
@@ -139,30 +139,19 @@ def test_effort_with_none_fields_does_not_fall_back() -> None:
     assert "reasoning_effort" not in request
 
 
-def test_doubao_auto_enables_thinking() -> None:
-    """豆包要求 thinking 与 reasoning_effort 同时给：没配就替它补 enabled，别让用户记这条。"""
-    request = _request(LLMConfig(provider="doubao", reasoning_effort="high"))
+def test_openai_protocol_passes_reasoning_effort_without_vendor_thinking() -> None:
+    """纯 OpenAI 协议只发标准 reasoning_effort，不主动塞入厂商私有 thinking。"""
+    request = _request(LLMConfig(provider="openai", reasoning_effort="high"))
 
-    assert request["extra_body"]["thinking"] == {"type": "enabled"}
+    assert "extra_body" not in request
     assert request["reasoning_effort"] == "high"
 
 
-def test_explicit_thinking_is_not_overridden() -> None:
-    """显式配了 thinking 就照办：自动补只在留空时发生。"""
-    request = _request(LLMConfig(provider="doubao", thinking="disabled"))
+def test_openai_extra_body_preserves_custom_thinking() -> None:
+    """需要厂商私有 thinking 字段时通过 extra_body 原样透传。"""
+    request = _request(LLMConfig(provider="openai", extra_body={"thinking": {"type": "disabled"}}))
 
     assert request["extra_body"]["thinking"] == {"type": "disabled"}
-
-
-def test_provider_decides_thinking_field() -> None:
-    """thinking 字段只发给认它的厂商：Gemini / OpenAI 收到会 400 Unknown name。"""
-    for provider in ("deepseek", "doubao"):
-        request = _request(LLMConfig(provider=provider, thinking="enabled"))
-        assert request["extra_body"]["thinking"] == {"type": "enabled"}, provider
-
-    for provider in ("gemini", "openai"):
-        request = _request(LLMConfig(provider=provider, thinking="enabled"))
-        assert "extra_body" not in request, provider
 
 
 def test_zero_max_tokens_is_omitted_from_request() -> None:

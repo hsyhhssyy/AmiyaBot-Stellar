@@ -217,14 +217,16 @@ def test_profile_key_is_required_when_base_has_none(work_dir: Path) -> None:
 
 
 def test_profile_effort_is_checked_per_provider(work_dir: Path) -> None:
-    """Gemini 不接受 max：模型预设按自己的 provider 校验，不跟顶层走。"""
+    """模型预设按自己的字段校验，非法 reasoning_effort 会被拦下。"""
     body = _PROFILES.replace(
         '        provider: openai\n        api_key: "sk-own-9999"',
-        '        provider: gemini\n        api_key: "sk-own-9999"\n        reasoning_effort: "max"',
+        '        provider: gemini\n        api_key: "sk-own-9999"\n        reasoning_effort: "bogus"',
     )
     _missing, invalid, _settings_obj = check_config(_config_with(work_dir, body), quiet=True)
 
-    assert any("profiles.items[1].llm.reasoning_effort" in item for item in invalid), invalid
+    assert any(
+        "items.1.llm.reasoning_effort" in item or "items[1].llm.reasoning_effort" in item for item in invalid
+    ), invalid
 
 
 # ---------------------------------------------------------------------------
@@ -1003,30 +1005,67 @@ def test_test_profile_reports_unreachable_as_result(work_dir: Path, monkeypatch:
 
 
 def test_probe_targets_gemini_generate_content() -> None:
-    """``astraflow_gemini`` 打的是原生 ``:generateContent``，请求体里没有 OpenAI 的 model 字段。"""
+    """``gemini`` 打的是原生 ``:generateContent``，官方 host 不带 Bearer 头。"""
     from stellar.webui import probe
 
     opener = _FakeOpener(body=b'{"candidates": [{"content": {"parts": [{"text": "pong"}]}}]}')
-    llm = _llm(provider="astraflow_gemini", base_url="", model="gemini-2.5-pro")
+    llm = _llm(provider="gemini", base_url="", model="gemini-2.5-pro")
 
     result = probe.chat_probe(llm, "sk-x", opener=opener)
 
     assert result["ok"] is True
-    assert result["endpoint"] == "https://api.modelverse.cn/v1beta/models/gemini-2.5-pro:generateContent"
+    assert result["endpoint"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+    assert opener.request.get_header("X-goog-api-key") == "sk-x"
+    assert opener.request.get_header("Authorization") is None
     payload = json.loads(opener.request.data)
     assert payload["contents"][0]["parts"][0]["text"] == "ping"
     assert "model" not in payload
 
 
+def test_probe_targets_anthropic_and_responses() -> None:
+    from stellar.webui import probe
+
+    anth_opener = _FakeOpener(body=b'{"model": "claude-sonnet", "content": [{"type": "text", "text": "pong"}]}')
+    anth = probe.chat_probe(
+        _llm(provider="anthropic", base_url="", model="claude-sonnet"), "sk-ant", opener=anth_opener
+    )
+    assert anth["ok"] is True
+    assert anth["endpoint"] == "https://api.anthropic.com/v1/messages"
+    assert anth_opener.request.get_header("X-api-key") == "sk-ant"
+    assert anth_opener.request.get_header("Anthropic-version") == "2023-06-01"
+    assert json.loads(anth_opener.request.data)["max_tokens"] <= 32
+
+    resp_opener = _FakeOpener(body=b'{"model": "gpt-5", "output": [{"type": "message"}]}')
+    resp = probe.chat_probe(_llm(provider="responses", base_url="", model="gpt-5"), "sk-resp", opener=resp_opener)
+    assert resp["ok"] is True
+    assert resp["endpoint"] == "https://api.openai.com/v1/responses"
+    assert resp_opener.request.get_header("Authorization") == "Bearer sk-resp"
+    assert json.loads(resp_opener.request.data)["input"] == "ping"
+
+
+def test_profiles_view_normalizes_legacy_providers(work_dir: Path) -> None:
+    legacy = (
+        _BASE
+        + "\nprofiles:\n  items:\n    - id: p1\n      llm:\n        provider: astraflow_gemini\n"
+        "        model: gemini-2.5-pro\n"
+    )
+    view = _state(_write(work_dir, legacy)).profiles_view()
+
+    assert view["base"]["provider"] == "openai"
+    assert view["base"]["base_url"] == "https://api.deepseek.com/v1"
+    assert view["models"][0]["provider"] == "gemini"
+    assert view["models"][0]["base_url"] == "https://api.modelverse.cn/v1beta"
+
+
 def test_probe_404_hint_depends_on_protocol() -> None:
-    """404 的排查方向随协议不同：原生协议要看 /v1beta，OpenAI 层要看 /v1。"""
+    """404 的排查方向随协议不同：原生协议要看 /v1beta，其余要看 /v1。"""
     from stellar.webui import probe
 
     def _404() -> urllib.error.HTTPError:
         return urllib.error.HTTPError("https://x.test", 404, "Not Found", {}, io.BytesIO(b"{}"))
 
     gemini = probe.chat_probe(
-        _llm(provider="astraflow_gemini", model="gemini-2.5-pro"), "sk-x", opener=_FakeOpener(error=_404())
+        _llm(provider="gemini", model="gemini-2.5-pro"), "sk-x", opener=_FakeOpener(error=_404())
     )
     openai = probe.chat_probe(_llm(), "sk-x", opener=_FakeOpener(error=_404()))
 

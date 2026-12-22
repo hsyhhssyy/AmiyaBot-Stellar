@@ -10,7 +10,15 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from stellar.config import LLM_ROLES, ROLE_LABELS, LLMConfig, ProfilesSection, check_profiles, fold_profiles
+from stellar.config import (
+    LLM_ROLES,
+    ROLE_LABELS,
+    LLMConfig,
+    ProfilesSection,
+    check_profiles,
+    fold_profiles,
+    normalize_legacy_provider,
+)
 from stellar.core.logging import get_logger
 from stellar.webui.probe import chat_probe
 from stellar.webui.schema import describe_profile_fields
@@ -112,10 +120,14 @@ class _ProfilesStateMixin:
     @staticmethod
     def _llm_view(llm: dict[str, Any]) -> dict[str, Any]:
         """一套模型参数的展示形态（默认模型卡与配置项共用，明文 key 只给掩码）。"""
+        provider, base_url = normalize_legacy_provider(
+            str(llm.get("provider") or "openai"),
+            str(llm.get("base_url") or ""),
+        )
         return {
-            "provider": str(llm.get("provider") or "deepseek"),
+            "provider": provider,
             "model": str(llm.get("model") or ""),
-            "base_url": str(llm.get("base_url") or ""),
+            "base_url": base_url or "",
             "vision_model": str(llm.get("vision_model") or ""),
             "temperature": llm.get("temperature", 0.3),
             "max_tokens": llm.get("max_tokens", 0),

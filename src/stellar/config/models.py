@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from stellar.core.billing import valid_schedule
 from stellar.core.contracts import EffortProfile
@@ -36,7 +36,7 @@ REQUIRED_FIELD_HINTS: dict[str, str] = {
 
 OPTIONAL_FIELD_HINTS: dict[str, str] = {
     "secrets.qq_token": "QQ 机器人 Token（群机器人 v2 不需要，仅频道老协议使用，可留空）",
-    "llm.base_url": "OpenAI 兼容端点地址（可留空，留空则用 llm.provider 的默认地址）",
+    "llm.base_url": "模型端点地址（可留空，留空则用 llm.provider 对应协议的默认地址）",
     "llm.vision_model": "带图时使用的视觉模型（可留空，留空复用 llm.model）",
     "mcp.auth_token": "MCP 鉴权 Token（可留空，留空表示不带 Authorization 头）",
     "web.api_key": "联网搜索专用的 DeepSeek key（开启 web.enabled 时必填，不复用 llm.api_key）",
@@ -79,74 +79,106 @@ _THINKING_VALUES = frozenset({"enabled", "disabled"})
 
 @dataclass(frozen=True)
 class ProviderProfile:
-    """单个 OpenAI 兼容提供商的差异（只放必须分叉的事实，不建类继承树）。
+    """单个模型协议的默认端点与思考档位差异（只放必须分叉的事实，不建类继承树）。
 
-    放在配置层而不是集成层：配置校验要按 provider 判断 ``reasoning_effort`` 是否合法，
+    放在配置层而不是集成层：配置校验要按协议判断 ``reasoning_effort`` 是否合法，
     而依赖方向是 ``config ← integrations``，config 不能反过来 import llm。
     """
 
     label: str
-    # 留空 = 不指定，交给 SDK 默认（OpenAI 官方端点）
     base_url: str | None
-    # 是否接受 ``extra_body.thinking = {"type": ...}``：DeepSeek / 豆包认，Gemini / OpenAI 不认
-    thinking_field: bool
     # ``reasoning_effort`` 的合法取值（别名会先归一到 low/high/max 再校验）
     effort_values: frozenset[str]
-    # 配了 ``reasoning_effort`` 时是否必须同时发 ``thinking: enabled``。
-    # 豆包是硬约束：不给 thinking 会被判成 disabled，然后报
-    # "Invalid combination of reasoning_effort and thinking type"。
-    needs_thinking: bool = False
 
 
 PROVIDERS: dict[str, ProviderProfile] = {
-    "deepseek": ProviderProfile(
-        label="DeepSeek",
-        base_url="https://api.deepseek.com/v1",
-        thinking_field=True,
+    "openai": ProviderProfile(
+        label="OpenAI",
+        base_url="https://api.openai.com/v1",
+        effort_values=frozenset({"low", "high", "max"}),
+    ),
+    "anthropic": ProviderProfile(
+        label="Anthropic",
+        base_url="https://api.anthropic.com/v1",
+        effort_values=frozenset({"low", "high", "max"}),
+    ),
+    "responses": ProviderProfile(
+        label="Responses",
+        base_url="https://api.openai.com/v1",
         effort_values=frozenset({"low", "high", "max"}),
     ),
     "gemini": ProviderProfile(
         label="Gemini",
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        thinking_field=False,
-        effort_values=frozenset({"low", "medium", "high", "xhigh"}),
-    ),
-    "doubao": ProviderProfile(
-        label="豆包（火山方舟）",
-        base_url="https://ark.cn-beijing.volces.com/api/v3",
-        thinking_field=True,
-        effort_values=frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"}),
-        needs_thinking=True,
-    ),
-    "openai": ProviderProfile(
-        label="OpenAI",
-        base_url=None,
-        thinking_field=False,
-        effort_values=frozenset({"low", "medium", "high"}),
-    ),
-    # Gemini 原生协议（``/v1beta`` + generateContent）：AstraFlow 的 Gemini 只在这层
-    # 提供，OpenAI 兼容层没有这些模型。请求体由 ``integrations/gemini.py`` 另外组装，
-    # ``thinking_field`` / ``effort_values`` 这两项对原生协议不生效（思考走 thinkingBudget）。
-    "astraflow_gemini": ProviderProfile(
-        label="AstraFlow Gemini",
-        base_url="https://api.modelverse.cn/v1beta",
-        thinking_field=False,
+        base_url="https://generativelanguage.googleapis.com/v1beta",
         effort_values=frozenset({"low", "high", "max"}),
     ),
 }
 
+# 旧厂商写法 → (目标协议, 对应厂商默认端点)：兼容升级前的 config.yaml。
+_LEGACY_PROVIDERS: dict[str, tuple[str, str]] = {
+    "deepseek": ("openai", "https://api.deepseek.com/v1"),
+    "doubao": ("openai", "https://ark.cn-beijing.volces.com/api/v3"),
+    "astraflow_gemini": ("gemini", "https://api.modelverse.cn/v1beta"),
+}
+
+
+def normalize_legacy_provider(provider: str, base_url: str | None = None) -> tuple[str, str | None]:
+    """把旧厂商名折成四协议之一，并在 ``base_url`` 留空时补回原厂商默认端点。"""
+    raw_provider = (provider or "").strip().lower()
+    raw_base = (base_url or "").strip() or None
+    mapped = _LEGACY_PROVIDERS.get(raw_provider)
+    if mapped is not None:
+        protocol, default_base = mapped
+        return protocol, raw_base or default_base
+    return raw_provider or "openai", raw_base
+
 
 def provider_profile(name: str) -> ProviderProfile:
-    """按配置名取 provider 画像（名字由 :class:`LLMConfig` 的 ``Literal`` 锁死）。"""
+    """按配置名取协议画像（名字由 :class:`LLMConfig` 的 ``Literal`` 锁死）。"""
     return PROVIDERS[name]
+
+
+class BotAccount(BaseModel):
+    """一个 QQ 机器人账号（``secrets.accounts[]`` 的一项）。
+
+    ``id`` 是内部稳定标识（记录、群归属与接口参数都用它），留空取 ``qq_appid``；
+    ``name`` 只用于界面展示，留空同 ``id``。一个账号对应一个独立的 ``AmiyaBot`` 连接。
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field("", description="账号标识（留空用 QQ AppID）；记录与控制台切换账号都按它区分。")
+    name: str = Field("", description="界面显示名，留空显示账号标识。")
+    qq_appid: str = Field("", description="开放平台 → 机器人 → 开发设置。")
+    qq_token: str = Field("", description="仅频道老协议使用；群机器人留空即可。")
+    qq_client_secret: str = Field("", description="群机器人 v2 用它换 access_token。")
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _blank_to_empty(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @model_validator(mode="after")
+    def _fill_defaults(self) -> BotAccount:
+        if not self.id:
+            object.__setattr__(self, "id", self.qq_appid)
+        if not self.name:
+            object.__setattr__(self, "name", self.id)
+        return self
 
 
 class Secrets(BaseModel):
     """QQ 开放平台凭据（``config.yaml`` 的 ``secrets`` 段）。
 
-    凭据跟着它所属的段走：模型 key 在 ``llm.api_key``、MCP 鉴权在 ``mcp.auth_token``、
-    联网搜索 key 在 ``web.api_key``——配一件事只需要翻一处。这一段只留 QQ 三项，
-    它们没有别的段可归。
+    两种写法等价，``accounts`` 优先：
+
+    - 单账号（向后兼容）：直接写 ``qq_appid`` / ``qq_client_secret`` / ``qq_token``；
+    - 多账号：写 ``accounts: [{id, name, qq_appid, qq_client_secret, qq_token}, ...]``。
+      留空时自动折叠成单账号列表，运行期只读 :attr:`accounts`。
 
     ``config.yaml`` 仍然**不入库**：``secrets`` 不是唯一原因，整份文件都含凭据，
     仓库里只提交空模板 ``config.yaml.example``。
@@ -156,11 +188,18 @@ class Secrets(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    qq_appid: str = Field(..., min_length=1, description="开放平台 → 机器人 → 开发设置。")
+    qq_appid: str = Field("", description="开放平台 → 机器人 → 开发设置（单账号简写）。")
     qq_token: str = Field("", description="仅频道老协议使用；群机器人留空即可。")
-    qq_client_secret: str = Field(..., min_length=1, description="群机器人 v2 用它换 access_token。")
+    qq_client_secret: str = Field("", description="群机器人 v2 用它换 access_token。")
+    accounts: list[BotAccount] = Field(
+        default_factory=list,
+        description="多机器人账号列表；每项含 id / name / qq_appid / qq_client_secret / qq_token。"
+        "控制台编辑 JSON 时留空密钥表示沿用原值。",
+    )
+    # 是否由单账号简写折叠而来：热重载比对时不把推导出的 accounts 另报一遍
+    _legacy_single: bool = PrivateAttr(default=False)
 
-    @field_validator("*", mode="before")
+    @field_validator("qq_appid", "qq_token", "qq_client_secret", mode="before")
     @classmethod
     def _blank_to_empty(cls, value: Any) -> Any:
         """``key:`` 留空是 YAML 的 null，归一化为空串（这样才会被判「未填」而不是「类型错」）。"""
@@ -169,6 +208,33 @@ class Secrets(BaseModel):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @model_validator(mode="after")
+    def _normalize_accounts(self) -> Secrets:
+        if self.accounts:
+            first = self.accounts[0]
+            # 单值字段始终镜像第一个账号：老调用点读 secrets.qq_appid 时不会拿到空串
+            object.__setattr__(self, "qq_appid", first.qq_appid)
+            object.__setattr__(self, "qq_token", first.qq_token)
+            object.__setattr__(self, "qq_client_secret", first.qq_client_secret)
+        elif self.qq_appid or self.qq_client_secret or self.qq_token:
+            object.__setattr__(self, "_legacy_single", True)
+            account = BotAccount(
+                id=self.qq_appid,
+                name=self.qq_appid,
+                qq_appid=self.qq_appid,
+                qq_token=self.qq_token,
+                qq_client_secret=self.qq_client_secret,
+            )
+            object.__setattr__(self, "accounts", [account])
+        return self
+
+    @property
+    def primary(self) -> BotAccount:
+        """默认账号（单账号配置也永远有一个）；未配置凭据时返回空账号占位。"""
+        if self.accounts:
+            return self.accounts[0]
+        return BotAccount()
 
 
 class ServerConfig(BaseModel):
@@ -236,9 +302,24 @@ class LLMConfig(BaseModel):
     跟问答用同一个强度通常会超时后静默放弃。
     """
 
-    # 决定默认端点、thinking 字段写法与 effort 合法值；各家差异见 docs/CONFIGURATION.md。
-    # ``astraflow_gemini`` 走 Gemini 原生协议（generateContent），不是 OpenAI 兼容层。
-    provider: Literal["deepseek", "gemini", "doubao", "openai", "astraflow_gemini"] = "deepseek"
+    # 决定接口协议与默认端点（openai / anthropic / responses / gemini）；差异见 docs/CONFIGURATION.md。
+    provider: Literal["openai", "anthropic", "responses", "gemini"] = "openai"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_provider(cls, value: Any) -> Any:
+        """把旧厂商名（deepseek / doubao / astraflow_gemini）折成对应协议与默认端点。"""
+        if not isinstance(value, dict):
+            return value
+        raw_provider = str(value.get("provider") or "").strip().lower()
+        if raw_provider not in _LEGACY_PROVIDERS:
+            return value
+        protocol, default_base = normalize_legacy_provider(raw_provider, value.get("base_url"))
+        migrated = dict(value)
+        migrated["provider"] = protocol
+        if not str(value.get("base_url") or "").strip():
+            migrated["base_url"] = default_base
+        return migrated
 
     # —— 账号与模型（必填项缺失会进「缺失项清单」，不是类型错误）——
     api_key: str = ""
@@ -253,7 +334,7 @@ class LLMConfig(BaseModel):
     # 0 = 不重试。参数与鉴权错误（4xx）永远不重试：重试只会把同一份错误再花一次钱。
     max_retries: int = Field(2, description="只重试 429 / 5xx / 超时；鉴权失败永远不重试。")
     retry_base_s: float = Field(0.5, description="第 n 次重试等 base × 2ⁿ⁻¹，再乘抖动。")
-    # 发不发这个字段由 provider 决定（DeepSeek / 豆包发，Gemini / OpenAI 不认）。
+    # 发不发思考字段由具体协议客户端决定。
     thinking: str | None = Field(None, description="留空跟随服务端；disabled 才能真正关掉。")
     reasoning_effort: str | None = Field(None, description="官方只认 low / high / max；别名会自动归一。")
     join_thinking: str | None = Field(None, description="留空继承上面；接话预算只有 25 秒。")
@@ -276,11 +357,11 @@ class LLMConfig(BaseModel):
         False,
         description="默认关闭；填了地址也要打开它才走代理。换厂商只翻这个开关，不用删地址。",
     )
-    # 只有 astraflow_gemini 认它：把稳定段建成显式缓存，之后按 cache_id 复用。
+    # 只有 gemini 认它：把稳定段建成显式缓存，之后按 cache_id 复用。
     # 缓存与 tools 互斥（带缓存就不能带函数声明），所以只在无工具调用时生效。
     cache: bool = Field(
         False,
-        description="Gemini 显式缓存：复用稳定提示词前缀。只对 astraflow_gemini 生效。",
+        description="Gemini 显式缓存：复用稳定提示词前缀。只对 gemini 生效。",
     )
     cache_ttl_s: float = Field(
         3600.0,
@@ -1200,6 +1281,61 @@ class WebSearchConfig(BaseModel):
         return (value or "").strip() or None
 
 
+class VideoConfig(BaseModel):
+    """视频理解（``video`` 段）：只放行为参数与模型预设指向。"""
+
+    enabled: bool = Field(True, description="关掉后不暴露视频理解工具。")
+    profile: str = Field(
+        "",
+        description="视频理解使用的模型预设 id（需支持音视频）；留空则沿用当前会话模型。",
+        json_schema_extra={"global_only": True},
+    )
+    max_duration_s: int = Field(600, ge=1, description="视频档时长上限（秒），超出退回音频档。")
+    inline_max_bytes: int = Field(
+        14_000_000,
+        ge=100_000,
+        description="视频/雪碧图原始字节上限（约 14MB，base64 后留余量在 20MB 内）。",
+        json_schema_extra={"global_only": True},
+    )
+    audio_max_bytes: int = Field(
+        8_000_000,
+        ge=100_000,
+        description="音频档原始字节上限，超出退回抽帧档。",
+        json_schema_extra={"global_only": True},
+    )
+    max_per_turn: int = Field(1, ge=1, le=5, description="每轮最多解析几个视频，防止反复重跑。")
+    timeout_s: float = Field(
+        60.0,
+        gt=0.0,
+        description="下载与内部模型调用的共享预算（秒），应小于整轮超时。",
+        json_schema_extra={"global_only": True},
+    )
+    cache_ttl_s: float = Field(
+        604800.0,
+        ge=0.0,
+        description="视频摘要缓存有效期（秒，0 = 关闭缓存）。",
+        json_schema_extra={"global_only": True},
+    )
+    cache_max_entries: int = Field(
+        50,
+        ge=0,
+        description="磁盘缓存最大条目数（按最近命中 LRU 淘汰）。",
+        json_schema_extra={"global_only": True},
+    )
+    use_env_proxy: bool = Field(
+        False,
+        description="默认直连，与 MCP / 联网搜索一致。",
+        json_schema_extra={"global_only": True},
+    )
+
+    @field_validator("profile", mode="before")
+    @classmethod
+    def _blank_profile(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return value.strip() if isinstance(value, str) else value
+
+
 class MediaConfig(BaseModel):
     host: str = Field(
         "127.0.0.1",
@@ -1282,6 +1418,17 @@ class WebUIConfig(BaseModel):
         "data/reply-log.jsonl",
         description="JSONL 追加写，按大小轮转；留空 = 只存内存，重启即丢。容器里请指向挂载卷。",
     )
+    chat_capacity: int = Field(
+        300,
+        ge=0,
+        le=2000,
+        description="每个群在内存里保留最近多少条聊天记录；0 = 不记录（「聊天记录」页签显示已关闭）。",
+    )
+    # 记的是群里的原话（包括 bot 没参与的那些），同样只给本机看。
+    chat_file: str = Field(
+        "data/chat-log.jsonl",
+        description="聊天记录归档（JSONL 追加写，按大小轮转）；留空 = 只存内存，重启即丢。",
+    )
 
 
 # 云端两个 provider 的默认端点；空 base_url 时按 provider 取。
@@ -1363,6 +1510,7 @@ class BehaviorConfig(BaseModel):
     groupkb: GroupKBConfig = Field(default_factory=GroupKBConfig)
     stickers: StickerConfig = Field(default_factory=StickerConfig)
     web: WebSearchConfig = Field(default_factory=WebSearchConfig)
+    video: VideoConfig = Field(default_factory=VideoConfig)
     mcp: MCPSection = Field(default_factory=MCPSection)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
@@ -1384,6 +1532,21 @@ class Settings:
     behavior: BehaviorConfig
     # 没有 ``profiles`` 段时为空表：默认模型就是顶层 ``llm``
     profiles: ProfilesSection = field(default_factory=ProfilesSection)
+
+    @property
+    def accounts(self) -> list[BotAccount]:
+        """运行期读取的账号列表（兼容单账号写法，永远按 ``secrets.accounts`` 遍历）。"""
+        return self.secrets.accounts
+
+    def account_of(self, account_id: str) -> BotAccount | None:
+        """按 id 取账号；空 id 或找不到返回 ``None``。"""
+        target = (account_id or "").strip()
+        if not target:
+            return None
+        for account in self.secrets.accounts:
+            if account.id == target:
+                return account
+        return None
 
     def profile_of(self, profile_id: str) -> LLMProfile | None:
         """按 id 取模型配置。"""

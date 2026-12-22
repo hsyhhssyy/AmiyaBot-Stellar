@@ -28,6 +28,7 @@ _JOIN_GRACE_S = 1.0
 
 # OpenAI SDK 不传 base_url 时的默认端点，留空即落到这里
 _OPENAI_DEFAULT = "https://api.openai.com/v1"
+_ANTHROPIC_VERSION = "2023-06-01"
 
 _STATUS_HINTS: dict[int, str] = {
     400: "请求被拒绝：多半是模型名不对，或该模型不支持 Chat Completions。",
@@ -45,30 +46,75 @@ _GEMINI_STATUS_HINTS: dict[int, str] = {
     404: "端点下没有这个路径：检查 base_url 是否写到 /v1beta，模型名是否存在。",
 }
 
+_ANTHROPIC_STATUS_HINTS: dict[int, str] = {
+    **_STATUS_HINTS,
+    400: "请求被拒绝：多半是模型名不对，或该模型不支持 Anthropic Messages。",
+    404: "端点下没有这个路径：检查 base_url 是否多了或少了 /v1。",
+}
+
+_RESPONSES_STATUS_HINTS: dict[int, str] = {
+    **_STATUS_HINTS,
+    400: "请求被拒绝：多半是模型名不对，或该模型不支持 Responses API。",
+    404: "端点下没有这个路径：检查 base_url 是否多了或少了 /v1。",
+}
+
 
 def resolve_endpoint(llm: LLMConfig) -> str:
-    """拼出发请求的完整地址（留空 base_url 用 provider 默认端点）。
-
-    两条链路路径不同：OpenAI 兼容层是 ``/chat/completions``，
-    ``astraflow_gemini`` 是 ``/models/{model}:generateContent``。
-    """
+    """拼出发请求的完整地址（留空 base_url 用协议默认端点）。"""
     base = (llm.base_url or provider_profile(llm.provider).base_url or _OPENAI_DEFAULT).strip().rstrip("/")
-    if llm.provider == "astraflow_gemini":
+    if llm.provider == "gemini":
         return f"{base}/models/{llm.model}:generateContent"
+    if llm.provider == "anthropic":
+        if base.endswith("/messages"):
+            return base
+        return f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+    if llm.provider == "responses":
+        return base if base.endswith("/responses") else f"{base}/responses"
     return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
 
 def _hints(llm: LLMConfig) -> dict[int, str]:
-    """错误提示随协议走：两条链路的 400 / 404 含义不一样。"""
-    return _GEMINI_STATUS_HINTS if llm.provider == "astraflow_gemini" else _STATUS_HINTS
+    """错误提示随协议走：不同协议的 400 / 404 含义不一样。"""
+    return {
+        "gemini": _GEMINI_STATUS_HINTS,
+        "anthropic": _ANTHROPIC_STATUS_HINTS,
+        "responses": _RESPONSES_STATUS_HINTS,
+    }.get(llm.provider, _STATUS_HINTS)
+
+
+def _headers(llm: LLMConfig, api_key: str, endpoint: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if llm.provider == "anthropic":
+        headers["x-api-key"] = api_key
+        headers["anthropic-version"] = _ANTHROPIC_VERSION
+        return headers
+    if llm.provider == "gemini":
+        headers["x-goog-api-key"] = api_key
+        if urlsplit(endpoint).hostname != "generativelanguage.googleapis.com":
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+    headers["Authorization"] = f"Bearer {api_key}"
+    return headers
 
 
 def _request_body(llm: LLMConfig) -> dict[str, Any]:
-    """最小补全请求：两条链路各自的结构。"""
-    if llm.provider == "astraflow_gemini":
+    """最小补全请求：各协议各自的结构。"""
+    if llm.provider == "gemini":
         return {
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
             "generationConfig": {"maxOutputTokens": 16},
+        }
+    if llm.provider == "anthropic":
+        return {
+            "model": llm.model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 16,
+        }
+    if llm.provider == "responses":
+        return {
+            "model": llm.model,
+            "input": "ping",
+            "max_output_tokens": 16,
         }
     return {
         "model": llm.model,
@@ -79,11 +125,15 @@ def _request_body(llm: LLMConfig) -> dict[str, Any]:
 
 
 def _reply_of(parsed: Any) -> str | None:
-    """成功响应的判据：OpenAI 有 ``choices``，Gemini 有 ``candidates``。"""
+    """成功响应的判据：Gemini `candidates`、Responses `output`、Anthropic `content`、OpenAI `choices`。"""
     if not isinstance(parsed, dict):
         return None
     if parsed.get("candidates"):
         return str(parsed.get("modelVersion") or "")
+    if isinstance(parsed.get("output"), list):
+        return str(parsed.get("model") or "")
+    if isinstance(parsed.get("content"), list):
+        return str(parsed.get("model") or "")
     if parsed.get("choices"):
         return str(parsed.get("model") or "")
     return None
@@ -190,11 +240,7 @@ def chat_probe(
         endpoint,
         data=payload,
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "Accept": "application/json",
-        },
+        headers=_headers(llm, api_key, endpoint),
     )
 
     started = time.monotonic()
@@ -238,7 +284,7 @@ def chat_probe(
     except ValueError:
         parsed = None
     if isinstance(parsed, dict) and 200 <= status < 300:
-        charge.finish(usage=json_usage(parsed, gemini=llm.provider == "astraflow_gemini"))
+        charge.finish(usage=json_usage(parsed, protocol=llm.provider))
     else:
         charge.finish(status="rejected" if 400 <= status < 500 and status != 408 else "unknown")
     reply = _reply_of(parsed)
@@ -246,13 +292,14 @@ def chat_probe(
         result.update(ok=True, message="连接正常")
         result["model"] = reply or llm.model
     else:
+        fallback_hints = {
+            "gemini": "端点可能不是 Gemini v1beta 接口，或 base_url 少写了 /v1beta。",
+            "anthropic": "端点可能不是 Anthropic Messages 接口，或 base_url 路径不对。",
+            "responses": "端点可能不是 OpenAI Responses 接口，或 base_url 少写了 /v1。",
+        }
         result.update(
             message="返回内容不是补全结果",
-            hint=(
-                "端点可能不是 Gemini v1beta 接口，或 base_url 少写了 /v1beta。"
-                if llm.provider == "astraflow_gemini"
-                else "端点可能不是 OpenAI 兼容接口，或 base_url 少写了 /v1。"
-            ),
+            hint=fallback_hints.get(llm.provider, "端点可能不是 OpenAI 兼容接口，或 base_url 少写了 /v1。"),
         )
     return result
 
