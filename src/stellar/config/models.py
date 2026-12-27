@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
@@ -282,6 +282,26 @@ class MCPSection(BaseModel):
     def _blank_token_to_none(cls, value: str | None) -> str | None:
         """空串归一为 ``None``（yaml 里留空等价于未配置）。"""
         return (value or "").strip() or None
+
+
+class PluginConfig(BaseModel):
+    """只允许由启动配置显式授权的入口，空白名单不匹配任何消息。"""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    accounts: list[str] | None = None
+    groups: list[str] | None = None
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class PluginsSection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    dir: str = Field("data/plugins", min_length=1)
+    timeout_s: float = Field(30, gt=0, allow_inf_nan=False)
+    items: dict[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")], PluginConfig] = Field(
+        default_factory=dict
+    )
 
 
 class LLMConfig(BaseModel):
@@ -771,7 +791,7 @@ class AgentConfig(BaseModel):
 # 可按群覆盖边界：只有标记为 ``global_only`` 的段或字段仅限全局配置，
 # 其余在模型里声明的字段自动支持按群覆盖与表单识别。
 GLOBAL_ONLY_SECTIONS: frozenset[str] = frozenset(
-    {"secrets", "llm", "mcp", "logging", "webui", "system", "profiles"}
+    {"secrets", "llm", "mcp", "plugins", "logging", "webui", "system", "profiles"}
 )
 KNOWN_JOIN_SIGNALS: tuple[str, ...] = ("why_question",)
 _TTS_PROVIDER_SPECIFIC_FIELDS: frozenset[str] = frozenset({"voice_id", "voice_source", "language", "speed"})
@@ -1532,6 +1552,8 @@ class Settings:
     behavior: BehaviorConfig
     # 没有 ``profiles`` 段时为空表：默认模型就是顶层 ``llm``
     profiles: ProfilesSection = field(default_factory=ProfilesSection)
+    # 插件入口决定哪些 Python 代码能在进程内执行，只从启动清单加载。
+    plugins: PluginsSection = field(default_factory=PluginsSection)
 
     @property
     def accounts(self) -> list[BotAccount]:

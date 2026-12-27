@@ -9,9 +9,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -21,11 +24,13 @@ from amiyabot.adapters.tencent.qqGroup.builder import SeqService, build_message_
 from amiyabot.builtin.message import Event
 from amiyabot.builtin.messageChain import Chain
 
-from stellar.config import BehaviorConfig, LLMConfig, ReplyConfig, Secrets, Settings
+from stellar.app import assemble
+from stellar.config import BehaviorConfig, LLMConfig, PluginConfig, PluginsSection, ReplyConfig, Secrets, Settings
 from stellar.conversation.interaction import BUTTON_EXPIRED_REPLY
 from stellar.conversation.tickets import ButtonTicketStore
 from stellar.core.chatlog import ROLE_USER, ChatLog
-from stellar.core.contracts import Button, RequestContext
+from stellar.core.contracts import Button, ProbeReport, RequestContext
+from stellar.core.journal import ReplyJournal
 from stellar.gateway import QQBotGateway
 from stellar.integrations.qq.chain import (
     KEYBOARD_SUPPORTED,
@@ -37,6 +42,7 @@ from stellar.integrations.qq.channel import (
     AmiyaBotReplyChannel,
     InteractionReplyResponder,
 )
+from stellar.plugins.runtime import PluginRuntime
 from tests.conftest import FakeClock
 
 BUTTON_EVENT: dict[str, Any] = {
@@ -892,3 +898,152 @@ async def test_bare_mention_records_no_model_placeholder_text() -> None:
     items, _ = log.history("GROUP")
     assert items[0]["text"] == "", "占位标记不该出现在聊天记录里"
     assert items[0]["at_bot"] == "阿米娅"
+
+
+@pytest.fixture
+def demo_plugins(monkeypatch, work_dir):
+    """用示例包的真实声明和 importlib 发现，不向测试解释器安装包。"""
+    root = Path(__file__).resolve().parents[1] / "examples" / "plugins"
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    entries = project["entry-points"]["stellar.plugins"]
+    dist = work_dir / "stellar_plugin_examples-0.1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Name: {project['name']}\nVersion: {project['version']}\n")
+    (dist / "entry_points.txt").write_text("[stellar.plugins]\n" + "".join(f"{k} = {v}\n" for k, v in entries.items()))
+    monkeypatch.syspath_prepend(root)
+    monkeypatch.syspath_prepend(work_dir)
+    return PluginsSection(enabled=True, items={name: PluginConfig(enabled=True) for name in reversed(entries)})
+
+
+async def test_installed_plugins_work_without_ambient_and_return_to_agent(demo_plugins, channel):
+    settings = _settings()
+    settings.behavior.ambient.enabled = False
+    pipeline = _StubPipeline()
+    observers = Mock()
+    journal = ReplyJournal()
+    rt = PluginRuntime(demo_plugins, channel, journal=journal)
+    await rt.start()
+    assert rt.active == ("demo-counter", "demo-round")
+    gateway = QQBotGateway.build(
+        settings, pipeline, watcher=observers, style=observers, groupkb=observers,
+        stickers=observers, plugins=rt.dispatcher,
+    )
+    item = gateway.bot.message_handlers[0]
+    for text in ("开始接龙", "今天开始接龙吗", "兔兔开始接龙了", "准备"):
+        assert not await item.custom_verify(_fake_message(text=text, message_id=text))
+    start = _fake_message(text="兔兔开始接龙", message_id="start")
+    assert await item.custom_verify(start)
+    assert channel.sent == []
+    await _dispatch(gateway, start)
+    await _dispatch(gateway, start)
+    assert len(channel.sent) == 1 and "准备" in channel.sent[0]
+    assert not await item.custom_verify(_fake_message(text="准备", user_id="other", message_id="other"))
+    await _dispatch(gateway, _fake_message(text="准备", message_id="ready"))
+    assert not await item.custom_verify(_fake_message(text="1", channel_id="else", message_id="else"))
+    for text in ("无关发言", "1", "2", "3"):
+        await _dispatch(gateway, _fake_message(text=text, message_id=text, user_id="other"))
+    assert channel.sent[-1] == "接龙成功，你已完成 1 次。"
+    assert channel.contexts[-1].user_id == "other"
+    assert journal.count() == 6 and not observers.mock_calls and not pipeline.seen
+    assert not await item.custom_verify(_fake_message(text="1", message_id="later"))
+    await _dispatch(gateway, _fake_message(text="正常聊天", is_at=True, message_id="normal"))
+    assert [ctx.text for ctx in pipeline.seen] == ["正常聊天"]
+    await rt.aclose()
+
+
+@pytest.mark.parametrize("finish", ["timeout", "disable", "end"])
+async def test_exclusive_release_restores_ambient_and_learning(demo_plugins, channel, finish):
+    demo_plugins.items["demo-round"].options = {"timeout_s": 0.04}
+    rt = PluginRuntime(demo_plugins, channel)
+    await rt.start()
+    watcher = Mock()
+    pipeline = _StubPipeline()
+    style = _StubStyle()
+    gateway = QQBotGateway.build(_settings(), pipeline, watcher=watcher, style=style, plugins=rt.dispatcher)
+    await _dispatch(gateway, _fake_message(text="开始接龙", is_at=True, message_id="start"))
+    await _dispatch(gateway, _fake_message(text="准备", message_id="ready"))
+    assert rt.dispatcher.is_exclusive(channel.contexts[-1])
+    if finish == "timeout":
+        async with asyncio.timeout(1):
+            while len(channel.sent) < 3:
+                await asyncio.sleep(0.005)
+        assert channel.sent[-1] == "接龙超时。"
+    elif finish == "disable":
+        await rt.disable("demo-counter")
+        assert rt.waiting == {"demo-round": ("demo.counter",)}
+        await rt.enable("demo-counter")
+    else:
+        await _dispatch(gateway, _fake_message(text="结束", user_id="other", message_id="end"))
+        assert channel.sent[-1] == "接龙结束。"
+    assert not rt.dispatcher.is_exclusive(channel.contexts[-1])
+    await _dispatch(gateway, _fake_message(text="路过", message_id="chat"))
+    assert [ctx.text for ctx in style.seen] == ["路过"]
+    watcher.observe.assert_called_once()
+    await asyncio.sleep(0.06)
+    assert len(channel.sent) == (2 if finish == "disable" else 3)
+    await rt.aclose()
+
+
+async def test_plugin_gateway_keeps_prefix_blocklist_and_at_checks(demo_plugins, channel):
+    settings = _settings()
+    settings.behavior.ambient.enabled = False
+    settings.behavior.bot.prefix = "!"
+    pipeline = _LedgerPipeline()
+    pipeline.channel.bot_openid = AsyncMock(return_value="SELF")
+    rt = PluginRuntime(demo_plugins, channel)
+    await rt.start()
+    blocklist = Mock()
+    blocklist.level.return_value = "drop"
+    gateway = QQBotGateway.build(settings, pipeline, blocklist=blocklist, plugins=rt.dispatcher)
+    item = gateway.bot.message_handlers[0]
+    assert not await item.custom_verify(_fake_message(text="兔兔开始接龙"))
+    assert not await item.custom_verify(_fake_message(text="!兔兔开始接龙", is_self=True))
+    assert not await item.custom_verify(_fake_message(text="!兔兔开始接龙", is_bot=True))
+    await _dispatch(gateway, _fake_message(text="!兔兔开始接龙", message_id="d"))
+    blocklist.level.return_value = "ignore"
+    await _dispatch(gateway, _fake_message(text="!兔兔开始接龙", message_id="i"))
+    blocklist.level.return_value = ""
+    await _dispatch(gateway, _fake_message(
+        text="!开始接龙", is_at=True, message_id="o", channel_openid="GROUP",
+        message={"content": "<@OTHER> !开始接龙", "mentions": [{"id": "OTHER", "bot": True}]},
+    ))
+    assert not channel.sent and not pipeline.seen
+    await _dispatch(gateway, _fake_message(text="!兔兔开始接龙", message_id="ok", user_id="new"))
+    assert len(channel.sent) == 1
+    await _dispatch(gateway, _fake_message(text="准备", message_id="ready", user_id="new"))
+    await _dispatch(gateway, _fake_message(text="!/reset", is_at=True, message_id="reset", user_id="new"))
+    assert [ctx.text for ctx in pipeline.seen] == ["/reset"]
+    await rt.aclose()
+
+
+async def test_assemble_and_shutdown_plugin_host(demo_plugins, channel, monkeypatch, work_dir):
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setattr("stellar.app.StreamableHTTPToolProvider.probe", AsyncMock(return_value=ProbeReport(ok=False)))
+    settings = _settings()
+    settings.plugins.enabled = True
+    settings.plugins.items = demo_plugins.items
+    settings.behavior.ambient.enabled = False
+    settings.behavior.stickers.enabled = False
+    app = await assemble(settings)
+    try:
+        assert app.plugins.active == ("demo-counter", "demo-round")
+        monkeypatch.setattr(app.channel, "send", channel.send)
+        await _dispatch(app.gateway, _fake_message(text="兔兔开始接龙", message_id="1"))
+        await _dispatch(app.gateway, _fake_message(text="准备", message_id="2"))
+        assert app.pipeline.group_busy(channel.contexts[-1])
+        assert await app.pipeline.handle_ambient(channel.contexts[-1], None, []) is None
+    finally:
+        await app.aclose()
+    assert not app.plugins.active and not app.pipeline.group_busy(channel.contexts[-1])
+    with pytest.raises(RuntimeError):
+        await app.plugin_resources.get_bytes("amiya", "/api/v1/version")
+
+
+async def test_plugin_image_bytes_pass_through_without_another_download() -> None:
+    result = SimpleNamespace(response=SimpleNamespace(json={"id": "sent"}))
+    data = _fake_message(send=AsyncMock(return_value=result))
+    channel = AmiyaBotReplyChannel(ReplyConfig(), "100000001")
+    ctx = RequestContext(text="image", user_id="member", channel_id="group", raw=data)
+    await channel.send(ctx, "", sticker=b"image-payload")
+    chain = data.send.await_args.args[0]
+    assert chain.chain[0].content == b"image-payload"

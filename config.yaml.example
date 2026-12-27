@@ -223,6 +223,21 @@ mcp:
   # 所有服务端共用一个 token（同一套服务的不同入口通常同一把钥匙）。
   auth_token: ""
 
+# 可选的进程内插件，仅加载已安装且逐项启用的可信 stellar.plugins 入口。改动后重启。
+plugins:
+  enabled: false
+  dir: data/plugins
+  timeout_s: 30
+  items: {}
+  # items:
+  #   demo-counter:
+  #     enabled: true
+  #   demo-round:
+  #     enabled: true
+  #     accounts: ["main"]       # 省略表示全部账号
+  #     groups: ["GROUP_ID"]     # 指定后仅这些群生效，不含私聊
+  #     options: {timeout_s: 30}
+
 # ----------------------------------------------------------------------------
 # 4. 联网搜索（可选，默认关）
 # ----------------------------------------------------------------------------

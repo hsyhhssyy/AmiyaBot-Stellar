@@ -23,6 +23,7 @@ from stellar.config.models import (
     AmbientConfig,
     BehaviorConfig,
     LLMConfig,
+    PluginsSection,
     ProfilesSection,
     Secrets,
     ServerConfig,
@@ -227,6 +228,16 @@ def _load_behavior(
             location = ".".join(str(part) for part in (error.get("loc") or ()))
             invalid.append(f"{location or config_path}：{error.get('msg', '取值非法')}")
         return BehaviorConfig()
+
+
+def _load_plugins(raw: dict[str, Any], invalid: list[str]) -> PluginsSection:
+    try:
+        return PluginsSection.model_validate(raw.get("plugins", {}))
+    except ValidationError as exc:
+        for error in exc.errors():
+            location = ".".join(str(part) for part in error["loc"])
+            invalid.append(f"plugins.{location or 'all'}：{error['msg']}")
+        return PluginsSection()
 
 
 def _load_profiles(raw: dict[str, Any], invalid: list[str]) -> ProfilesSection:
@@ -601,13 +612,14 @@ def check_config(raw: dict[str, Any], *, quiet: bool = False) -> tuple[list[str]
     hoisted = _hoist_legacy(raw, quiet=quiet)
     behavior = _load_behavior(hoisted, "<memory>", invalid)
     profiles = _load_profiles(hoisted, invalid)
+    plugins = _load_plugins(hoisted, invalid)
     _cross_validate(behavior, profiles, invalid, quiet=quiet)
     secrets = _collect_secrets(hoisted.get("secrets"), missing, invalid)
     _collect_required(behavior, missing)
 
     if missing or invalid or secrets is None:
         return missing, invalid, None
-    return missing, invalid, Settings(secrets=secrets, behavior=behavior, profiles=profiles)
+    return missing, invalid, Settings(secrets=secrets, behavior=behavior, profiles=profiles, plugins=plugins)
 
 
 def load_settings(config_path: str = DEFAULT_CONFIG_PATH) -> Settings:
@@ -629,6 +641,7 @@ def load_settings(config_path: str = DEFAULT_CONFIG_PATH) -> Settings:
     raw = _hoist_legacy(_read_config(config_path, invalid))
     behavior = _load_behavior(raw, config_path, invalid)
     profiles = _load_profiles(raw, invalid)
+    plugins = _load_plugins(raw, invalid)
     _cross_validate(behavior, profiles, invalid)
     secrets = _collect_secrets(raw.get("secrets"), missing, invalid)
     _collect_required(behavior, missing)
@@ -636,7 +649,7 @@ def load_settings(config_path: str = DEFAULT_CONFIG_PATH) -> Settings:
     if missing or invalid or secrets is None:
         raise ConfigError(missing=missing, invalid=invalid)
 
-    return Settings(secrets=secrets, behavior=behavior, profiles=profiles)
+    return Settings(secrets=secrets, behavior=behavior, profiles=profiles, plugins=plugins)
 
 
 __all__ = [

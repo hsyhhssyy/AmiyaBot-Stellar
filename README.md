@@ -20,6 +20,7 @@
 - **表情包**：收集群里的动画表情，用多模态模型打标签后按需发送。
 - **多套模型**：模型预设 + 角色组合；给不同的群绑定不同的组合，并按顺序兜底。
 - **可选**：联网搜索（DeepSeek）、语音合成（DeepSeek / 自建 GPT-SoVITS / IndexTTS）。默认都关。
+- **[原生插件](docs/PLUGINS.md)** 支持独立安装的 Python 包、共享服务、限时会话与群独占，默认关闭。
 
 ## 快速开始
 
@@ -61,6 +62,7 @@ make logs
 |---|---|
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 安装、部署、控制台、排障 |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | `config.yaml` 全字段与默认值 |
+| [`docs/PLUGINS.md`](docs/PLUGINS.md) | 安装示例、声明插件、命令与会话、共享 MCP 服务 |
 | [`docs/MODELS.md`](docs/MODELS.md) | 模型预设、角色组合与群绑定 |
 | [`docs/CACHING.md`](docs/CACHING.md) | Gemini 显式缓存：开关、生命周期、成本判断 |
 | [`docs/BEHAVIOR.md`](docs/BEHAVIOR.md) | 触发、旁听、输出、按钮、图片与语音、群风格、群记忆、联网搜索 |

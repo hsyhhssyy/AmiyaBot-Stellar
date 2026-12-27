@@ -692,6 +692,7 @@ def build_pipeline(agent: Any, **overrides: Any) -> Any:
         image_fetcher=overrides.get("image_fetcher"),
         ambient_buffer=overrides.get("ambient_buffer"),
         control=overrides.get("control"),
+        group_busy=overrides.get("group_busy"),
         tts=overrides.get("tts"),
         voice_prob=overrides.get("voice_prob", 0.0),
     )
@@ -2714,3 +2715,30 @@ def test_gate_applies_learned_signal_scale_and_manual_override() -> None:
     gate_zero = ParticipationGate(cfg_zero, clock=FakeClock(), rng=lambda: 0.0)
     decision = gate_zero.evaluate("g1", [entry("阿米娅 为什么", ts=1000.0)])
     assert decision.action == "answer" and decision.reason == "addressed"
+
+
+async def test_exclusive_group_skips_queued_judge_and_suppresses_inflight_join() -> None:
+    cfg = AmbientConfig(
+        quiet_gap_s=0, observe_only=False, min_window_messages=1, judge_enabled=True,
+        judge_min_score=0, judge_max_score=1, join_confidence=0,
+    )
+    judge = _StubJudge(True)
+    gate = ParticipationGate(cfg, clock=FakeClock(), rng=lambda: 0.0)
+    watcher = AmbientWatcher(
+        AmbientBuffer(cfg), gate, cfg, judge=judge, group_busy=lambda ctx: True,
+        on_join=lambda *args: pytest.fail("group busy"),
+    )
+    watcher.observe("g1", make_ctx(text="H12-4 掉什么材料啊", origin="ambient"))
+    await watcher.drain()
+    assert judge.calls == 0
+    await watcher.aclose()
+
+    agent = _StubAgent("正在生成的插话")
+    channel = ListReplyChannel()
+    pipeline = build_pipeline(agent, channel=channel, group_busy=lambda ctx: bool(agent.calls))
+    await pipeline.handle_ambient(
+        make_ctx(text="这模组什么效果"),
+        ParticipationDecision(action="join", confidence=0.8, reason="chime_in"),
+        [entry("这模组什么效果")],
+    )
+    assert len(agent.calls) == 1 and not channel.sent

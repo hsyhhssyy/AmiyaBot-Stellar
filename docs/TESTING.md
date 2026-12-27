@@ -45,6 +45,8 @@
 | 并发与排队 | `ARCHITECTURE.md` §一次群消息的处理 | `test_concurrency.py` |
 | Agent 循环与降级 | `ARCHITECTURE.md` §核心契约 | `test_agent.py` |
 | 工具注册表 | `ARCHITECTURE.md` §核心契约 | `test_tools.py` |
+| 原生插件入口、服务依赖、事件、清理与会话 | `PLUGINS.md` | `test_plugins.py`、`test_qq_glue.py` |
+| 具名 MCP 资源与条件请求 | `PLUGINS.md` | `test_plugin_resources.py` |
 | MCP 客户端 | `UPSTREAM.md` §已核实的 API 与陷阱 | `test_mcp_unit.py` |
 | MCP 冒烟（集成） | `UPSTREAM.md` §已核实的 API 与陷阱 | `test_mcp_integration.py` |
 | 提示词结构与缓存前缀 | `BEHAVIOR.md` §10 | `test_prompt_cache.py` |

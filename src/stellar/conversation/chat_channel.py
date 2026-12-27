@@ -42,7 +42,7 @@ class ChatLogChannel:
         at: bool = False,
         proactive: bool = False,
         voice: str = "",
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         await self.inner.send(  # type: ignore[attr-defined]
             ctx,
@@ -113,7 +113,7 @@ class AccountReplyChannel:
         at: bool = False,
         proactive: bool = False,
         voice: str = "",
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         channel = self.channel_for(ctx)
         await channel.send(  # type: ignore[attr-defined]

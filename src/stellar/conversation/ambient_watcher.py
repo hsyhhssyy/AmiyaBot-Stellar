@@ -54,6 +54,7 @@ class AmbientWatcher:
         cfg_of: Callable[[str], AmbientConfig] | None = None,
         seen_of: Callable[[str], int] | None = None,
         style_min_of: Callable[[str], int] | None = None,
+        group_busy: Callable[[RequestContext], bool] | None = None,
     ) -> None:
         self._buffer = buffer
         self._gate = gate
@@ -62,6 +63,7 @@ class AmbientWatcher:
         self._cfg_of = cfg_of
         self._seen_of = seen_of
         self._style_min_of = style_min_of
+        self._group_busy = group_busy
         self._on_join = on_join
         self._judge = judge
         self._control = control
@@ -232,6 +234,9 @@ class AmbientWatcher:
         if len(messages) < max(1, int(cfg.min_window_messages)):
             return
 
+        # 定时器可能在开局之前已排队，群被接管后不再调用判官。
+        if self._group_busy and self._group_busy(messages[-1].ctx):
+            return
         decision = self._gate.evaluate(group_id, messages)
         if not decision.should_speak:
             # INFO 而不是 DEBUG：线上默认级别就是 INFO，而「为什么一句话都没接」

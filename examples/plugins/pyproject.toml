@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stellar-plugin-examples"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["amiyabot-stellar"]
+
+[project.entry-points."stellar.plugins"]
+demo-counter = "demo_counter:plugin"
+demo-round = "demo_round:plugin"
+
+[tool.setuptools]
+py-modules = ["demo_counter", "demo_round"]

@@ -22,6 +22,7 @@ _RESTART_SECTIONS: dict[str, str] = {
     "secrets": "QQ 凭据在启动时完成握手",
     "webui": "配置台的监听端口与口令在启动时绑定",
     "mcp": "MCP 连接与工具清单在启动时探测",
+    "plugins": "可信插件清单与依赖在启动时装配",
 }
 
 # 段内个别字段不能热更（同段其余字段可以）
@@ -103,6 +104,7 @@ def paths_of(settings: Settings) -> dict[str, Any]:
     """``Settings`` 的扁平视图（热更比对与生效落点共用同一套路径）。"""
     flat = _flatten(settings.behavior)
     flat.update(_flatten(settings.profiles, "profiles."))
+    flat.update(_flatten(settings.plugins, "plugins."))
     flat.update(_flatten(settings.secrets, "secrets."))
     if getattr(settings.secrets, "_legacy_single", False):
         # 单账号简写会推导出 accounts：变更已由 secrets.qq_* 表达，别重复报需重启

@@ -52,6 +52,8 @@ from stellar.core.journal import (
 )
 from stellar.core.logging import get_logger
 
+_GROUP_BUSY = "群会话占用"
+
 
 class _PipelineAmbientMixin:
     """封装主动接话、旁听落盘记录与本群最近发言上下文拼装。"""
@@ -74,6 +76,8 @@ class _PipelineAmbientMixin:
           （否则用户会在私聊里发现它「知道」自己没说过的事）；
         - **任何失败都只记日志**：群里没人期待这句，报错只会显得坏掉。
         """
+        if self.group_busy and self.group_busy(ctx):
+            return None
         started = time.monotonic()
         rec = self.journal.begin(ctx, mode=MODE_JOIN, origin="ambient") if self.journal is not None else None
         if rec is not None:
@@ -348,6 +352,10 @@ class _PipelineAmbientMixin:
             return
         self._stage(rec, "Agent", agent_started)
         self._fill_agent(rec, result)
+        # 推理期间群里可能已经开局，生成完要再判一次。
+        if self.group_busy and self.group_busy(ctx):
+            self._mark(rec, MODE_JOIN, STATUS_SKIPPED, _GROUP_BUSY)
+            return None
 
         answer = (result.text or "").strip()
         if rec is not None:

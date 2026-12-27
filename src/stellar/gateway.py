@@ -23,6 +23,7 @@ from stellar.config import AmbientConfig, BehaviorConfig, Blocklist, BotAccount,
 from stellar.conversation.ambient import AmbientWatcher
 from stellar.conversation.at import downgrade_at_other_bot, has_unmatched_at_mark, mentions_other_bot
 from stellar.conversation.chat_channel import ChatLogChannel
+from stellar.conversation.control import detect_silence_command
 from stellar.conversation.groupkb import GroupKnowledge
 from stellar.conversation.interaction import (
     BUTTON_EXPIRED_REPLY,
@@ -32,6 +33,7 @@ from stellar.conversation.interaction import (
 from stellar.conversation.loopguard import LoopGuard
 from stellar.conversation.payload import parse_forward, parse_quoted
 from stellar.conversation.pipeline import Pipeline
+from stellar.conversation.pipeline_helpers import CMD_HELP, CMD_MEMORY, CMD_RESET, CMD_STYLE
 from stellar.conversation.style import StyleLearner
 from stellar.conversation.tickets import (
     TICKET_EXPIRED,
@@ -45,10 +47,11 @@ from stellar.conversation.trigger import (
     Trigger,
     build_context,
     classify,
+    plugin_message,
 )
 from stellar.core.accounts import AccountGroupMap
 from stellar.core.chatlog import ROLE_USER, ChatLog
-from stellar.core.contracts import PLACEHOLDER_TEXTS, RequestContext
+from stellar.core.contracts import PLACEHOLDER_TEXTS, PluginDispatcher, PluginMessage, RequestContext
 from stellar.core.errors import StellarError
 from stellar.core.logging import get_logger
 from stellar.integrations.qq.chain import KEYBOARD_SUPPORTED
@@ -85,11 +88,14 @@ class QQBotGateway:
         account: BotAccount | None = None,
         channel: object | None = None,
         group_map: AccountGroupMap | None = None,
+        plugins: PluginDispatcher | None = None,
     ) -> None:
         self._settings = settings
         # 一个 gateway 只服务一个账号：连接凭据、键盘 appid、引用账本与群归属都按它隔离
         accounts = settings.secrets.accounts
         self._account = account or (accounts[0] if accounts else BotAccount(
+            id=settings.secrets.qq_appid,
+            name=settings.secrets.qq_appid,
             qq_appid=settings.secrets.qq_appid,
             qq_client_secret=settings.secrets.qq_client_secret,
             qq_token=settings.secrets.qq_token,
@@ -97,6 +103,7 @@ class QQBotGateway:
         self._channel = channel
         self._group_map = group_map
         self._pipeline = pipeline
+        self._plugins = plugins
         self._watcher = watcher
         # 与 Pipeline 共用同一份票据表（装配根传入）；单独构造只用于测试
         self._tickets = tickets
@@ -133,6 +140,7 @@ class QQBotGateway:
         account: BotAccount | None = None,
         channel: object | None = None,
         group_map: AccountGroupMap | None = None,
+        plugins: PluginDispatcher | None = None,
     ) -> QQBotGateway:
         """装配 ``qq_global`` 适配器并注册消息处理器（多账号时每个账号各建一个）。"""
         gateway = cls(
@@ -150,6 +158,7 @@ class QQBotGateway:
             account=account,
             channel=channel,
             group_map=group_map,
+            plugins=plugins,
         )
         gateway._create_bot()
         return gateway
@@ -307,7 +316,9 @@ class QQBotGateway:
                     _log.debug(f"group ambient cfg failed err={type(exc).__name__}: {exc}")
             return bot_cfg, trigger_cfg
 
-        async def _trig(data: Message) -> Trigger:
+        plugins = self._plugins
+
+        async def _trig(data: Message) -> tuple[Trigger, PluginMessage | None]:
             """判定触发方式，并复核「@ 的到底是不是这个机器人」。
 
             ``amiyabot`` 的 ``remove_at_mark`` 会把 mentions 里**任意一个** bot 条目
@@ -330,6 +341,7 @@ class QQBotGateway:
                     quoted_self = channel.knows_quote(ref_id, parse_quoted(data)[0])
             msg_bot_cfg, trigger_cfg = _msg_cfgs(data)
             trigger = classify(data, msg_bot_cfg, trigger_cfg, quoted_self=quoted_self)
+            other_bot = False
             # 只在「有歧义」时才去查自己的 openid：
             #   A) mentions 里有别的机器人 → 框架拿它当自己
             #   B) content 里的 @ 标记比 mentions 多 → 有对象不在 mentions 里
@@ -345,11 +357,22 @@ class QQBotGateway:
                 bot_id = await channel.bot_openid(group) if isinstance(channel, AmiyaBotReplyChannel) else ""
                 resolved = downgrade_at_other_bot(trigger, data, bot_id)
                 if resolved != trigger:
+                    other_bot = True
                     _log.info(
                         f"at other bot, downgraded to ambient channel={group or '-'} "
                         f"user={getattr(data, 'user_id', '')} msg={getattr(data, 'message_id', '')}"
                     )
                 trigger = resolved
+
+            matched = None
+            if plugins is not None and not other_bot:
+                candidate = plugin_message(data, msg_bot_cfg, trigger_cfg.names, account.id, quoted_self=quoted_self)
+                if candidate is not None and plugins.matches(candidate):
+                    # 管理指令和静默始终由宿主处理，避免被宽匹配或群独占吞掉。
+                    reserved = candidate.text.lower().partition(" ")[0] in (CMD_HELP, CMD_RESET, CMD_MEMORY, CMD_STYLE)
+                    silence = candidate.channel == "group" and detect_silence_command(candidate.text)
+                    if not (candidate.addressed and (reserved or silence)):
+                        matched = candidate
 
             # 机器人互刷熔断：另一个 AI 机器人每轮都用「引用你」说话，`author.bot`
             # 却可能根本没被平台标上，只能靠「同一人连续点名且无人插话」认出来。
@@ -359,7 +382,9 @@ class QQBotGateway:
                     str(getattr(data, "channel_id", "") or ""),
                     str(getattr(data, "user_id", "") or ""),
                     str(getattr(data, "message_id", "") or ""),
-                    addressed=trigger == TRIGGER_MENTION,
+                    addressed=trigger == TRIGGER_MENTION or bool(
+                        matched and matched.channel == "group" and matched.addressed
+                    ),
                     now=time.monotonic(),
                     limit=msg_bot_cfg.loop_guard_limit,
                 )
@@ -368,13 +393,13 @@ class QQBotGateway:
                         f"loop guard tripped, staying silent channel={getattr(data, 'channel_id', '') or '-'} "
                         f"user={getattr(data, 'user_id', '')} msg={getattr(data, 'message_id', '')}"
                     )
-                    return TRIGGER_IGNORE
+                    return TRIGGER_IGNORE, None
 
-            return trigger
+            return trigger, matched
 
         async def _verify(data: Message) -> bool:
-            trigger = await _trig(data)
-            if trigger == TRIGGER_IGNORE:
+            trigger, matched = await _trig(data)
+            if trigger == TRIGGER_IGNORE and matched is None:
                 _log.debug(
                     f"drop message: trigger=ignore user={getattr(data, 'user_id', '')} "
                     f"msg={getattr(data, 'message_id', '')} chars={len(getattr(data, 'text', '') or '')}"
@@ -391,9 +416,11 @@ class QQBotGateway:
         # allow_direct=True：必须显式开启，否则私信会在 custom_verify 之前被丢弃
         @bot.on_message(check_prefix=False, allow_direct=True, verify=_verify)
         async def _on_message(data: Message):  # 框架回调，返回 None 即可
-            trigger = await _trig(data)
+            trigger, matched = await _trig(data)
             msg_bot_cfg, _ = _msg_cfgs(data)
-            context = build_context(data, msg_bot_cfg, trigger)
+            # 旁听关闭时也能收到无 @ 的开局和答题，未命中仍保持 ignore。
+            incoming = TRIGGER_AMBIENT if matched and trigger == TRIGGER_IGNORE else trigger
+            context = build_context(data, msg_bot_cfg, incoming)
             if context is None:
                 return None
             context.account_id = account.id
@@ -426,6 +453,15 @@ class QQBotGateway:
                 context,
                 at_bot=trigger == TRIGGER_MENTION and bool(getattr(data, "is_at", False)),
             )
+
+            if matched is not None and plugins is not None:
+                control = getattr(pipeline, "control", None)
+                if control is not None and context.channel == "group" and control.silenced(context.channel_id):
+                    if not matched.addressed:
+                        return None
+                    control.resume(context.channel_id)
+                await plugins.dispatch(matched, context)
+                return None
 
             # 群风格采样搭的是「接收群消息」这条通路：ambient.enabled=false 时
             # 非 @ 消息在 classify 就判 ignore，只剩 @ 与叫名字的能进样本。
@@ -555,7 +591,8 @@ class QQBotGateway:
                 f"chars={len(click.text)} ticket={verdict} interaction_id={click.event_id} "
                 f"event_id={getattr(data, 'event_id', '') or '-'}"
             )
-            await pipeline.handle(context)
+            if plugins is None or not plugins.is_exclusive(context):
+                await pipeline.handle(context)
             return None
 
     async def run(self) -> None:

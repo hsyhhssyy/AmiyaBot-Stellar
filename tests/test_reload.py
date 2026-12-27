@@ -585,3 +585,12 @@ async def test_media_prefetch_hot_reloads_and_revalidates_group_config(tmp_path)
     await app.hot_reload(context, fresh)
     assert "tts" not in store.override_sections("g-tts")
 
+
+
+def test_plugin_activation_and_options_require_restart() -> None:
+    before = _settings()
+    fresh = _settings({"plugins": {"enabled": True, "items": {"counter": {"enabled": True}}}})
+    plan = apply_hot(before, fresh)
+    assert {path for path, _ in plan.restart} == {"plugins.enabled", "plugins.items"}
+    assert not before.plugins.enabled
+    assert not before.plugins.items

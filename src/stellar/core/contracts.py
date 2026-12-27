@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
+from re import Pattern
 from typing import Any, Literal, Protocol, runtime_checkable
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -324,6 +326,103 @@ class Button:
     data: str
 
 
+PLUGIN_API_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class PluginMessage:
+    """仅含本次发言，不向插件透传平台对象、凭据或被引用的正文。"""
+
+    text: str
+    user_id: str
+    channel: ChannelKind
+    channel_id: str
+    account_id: str
+    message_id: str
+    guild_id: str = ""
+    nickname: str = ""
+    is_admin: bool = False
+    addressed: bool = True
+    # 称呼也可能是答案，保留去前缀后、剥称呼前的正文。
+    original: str = ""
+    at_target: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PluginReply:
+    text: str = ""
+    images: tuple[str, ...] = ()
+    local_image: str | bytes = ""
+    voice: str = ""
+    at: bool = False
+
+
+PluginResult = str | PluginReply | None
+PluginHandler = Callable[["PluginTurn"], Awaitable[PluginResult]]
+PluginTimeout = Callable[[], Awaitable[PluginResult]]
+PluginPattern = str | Pattern[str]
+
+
+class PluginTurn(Protocol):
+    message: PluginMessage
+
+    def wait_user(
+        self, handler: PluginHandler, *, timeout: float, match: PluginPattern | None = None,
+        on_timeout: PluginTimeout | None = None,
+    ) -> None:
+        """只等本人的下一次匹配。"""
+        ...
+
+    def exclusive(
+        self, handler: PluginHandler, *, timeout: float, on_timeout: PluginTimeout | None = None,
+    ) -> None:
+        """接管本群的下一轮，继续接管需在新回合再次声明。"""
+        ...
+
+
+class PluginContext(Protocol):
+    name: str
+    options: Mapping[str, Any]
+    data_dir: Path
+
+    def provide(self, name: str, service: object) -> None: ...
+    def require(self, name: str) -> Any: ...
+    def command(self, pattern: PluginPattern, handler: PluginHandler) -> None: ...
+    def on(self, event: str, listener: Callable[[Any], Awaitable[None]]) -> None: ...
+    async def emit(self, event: str, payload: Any = None) -> None: ...
+    def effect(self, cleanup: Callable[[], Awaitable[None] | None]) -> None: ...
+    def later(self, seconds: float, callback: Callable[[], Awaitable[None]]) -> Callable[[], None]: ...
+    def interval(self, seconds: float, callback: Callable[[], Awaitable[None]]) -> Callable[[], None]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PluginSpec:
+    """stellar.plugins 入口导出的声明，apply 成功返回后发布全部注册。"""
+
+    name: str
+    apply: Callable[[PluginContext], Awaitable[None]]
+    inject: tuple[str, ...] = ()
+    priority: int = 0
+    version: str = "0"
+    api_version: int = PLUGIN_API_VERSION
+
+
+class PluginDispatcher(Protocol):
+    def matches(self, message: PluginMessage) -> bool: ...
+    async def dispatch(self, message: PluginMessage, ctx: RequestContext) -> bool: ...
+    def is_exclusive(self, ctx: RequestContext) -> bool: ...
+
+
+class MCPResources(Protocol):
+    """按已配置的服务名称访问同源的只读 HTTP 数据和素材。"""
+
+    async def get_json(self, server: str, path: str) -> Any: ...
+    async def get_bytes(self, server: str, path: str) -> bytes: ...
+    async def get_asset(self, server: str, url: str) -> bytes:
+        """只取数据接口返回的素材路径，始终从具名服务加载。"""
+        ...
+
+
 @runtime_checkable
 class LLMClient(Protocol):
     """LLM 客户端契约（OpenAI 兼容实现见 ``stellar.integrations.llm``）。"""
@@ -393,7 +492,7 @@ class ReplyChannel(Protocol):
         at: bool = False,
         proactive: bool = False,
         voice: str = "",
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         """发送一条消息：``text`` 可以为空（此时只发 ``images`` / ``voice`` / ``sticker``）。
 
@@ -402,7 +501,7 @@ class ReplyChannel(Protocol):
 
         ``voice`` 是要发送的语音文件路径（本地 wav），空串表示不发。语音消息不带文字，
         所以调用方通常先发正文、再单独发一条语音。
-        ``sticker`` 是已整理好的本地图片路径，空串表示不发。
+        ``sticker`` 是本地图片路径或图片字节，空串表示不发。
 
         ``buttons`` 是按行分好的按钮（内层每个元素是一行）。
         平台侧按钮只能挂在 markdown 消息上，通道实现负责换消息类型；
@@ -449,12 +548,12 @@ class InteractionResponder(Protocol):
         images: Sequence[str] = (),
         buttons: Sequence[Sequence[Button]] = (),
         at: bool = False,
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         """把一条回复发到这次交互的会话里。
 
         ``at=True`` 时 @ 点击按钮的那个人（只有本次事件的第一条该这么做）。
-        ``sticker`` 是已整理好的本地图片路径，空串表示不发。
+        ``sticker`` 是本地图片路径或图片字节，空串表示不发。
         """
         ...
 
@@ -522,6 +621,18 @@ __all__ = [
     "LLMResponse",
     "MCPToolInfo",
     "Origin",
+    "PLUGIN_API_VERSION",
+    "MCPResources",
+    "PluginContext",
+    "PluginDispatcher",
+    "PluginHandler",
+    "PluginMessage",
+    "PluginPattern",
+    "PluginReply",
+    "PluginResult",
+    "PluginSpec",
+    "PluginTimeout",
+    "PluginTurn",
     "ProbeReport",
     "ReplyChannel",
     "RequestContext",

@@ -148,6 +148,7 @@ class Pipeline(_PipelineAmbientMixin):
         journal: ReplyJournal | None = None,
         agents: AgentPool | None = None,
         stickers: StickerService | None = None,
+        group_busy: Callable[[RequestContext], bool] | None = None,
     ) -> None:
         self.agent = agent
         # 模型配置：None = 这个部署只有一套模型；有它时按群解析 Agent，默认副本仍是上面那个 ``agent``。
@@ -182,6 +183,7 @@ class Pipeline(_PipelineAmbientMixin):
         # 群级控制（静默期）：与旁听链路共用同一个实例，
         # 否则「@ 也不回」和「旁听不插嘴」会各判各的。
         self.control = control
+        self.group_busy = group_busy
         # 全局闸门：未注入时按默认值自建
         self.limiter = limiter or ConcurrencyLimiter()
         # 按钮票据：网关（gateway.py）判「该不该让这次点击进 Agent」时要读同一份表，

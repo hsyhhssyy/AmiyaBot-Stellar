@@ -115,7 +115,7 @@ class InteractionReplyResponder:
         images: Sequence[str] = (),
         buttons: Sequence[Sequence[Button]] = (),
         at: bool = False,
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         """发事件锚定的消息（有 @ 或按钮时走 markdown）。"""
         chain = Chain(at=False)
@@ -234,7 +234,7 @@ class AmiyaBotReplyChannel:
         at: bool = False,
         proactive: bool = False,
         voice: str = "",
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         data = ctx.raw
         if data is None:
@@ -363,7 +363,7 @@ class AmiyaBotReplyChannel:
         images: Sequence[str],
         buttons: Sequence[Sequence[Button]],
         at: bool = False,
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         """正文、按钮及媒体共用一个事件锚点。"""
         if not text.strip() and not images and not sticker:

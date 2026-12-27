@@ -30,7 +30,7 @@
 依赖方向单向，**禁止反向 import**：
 
 ```
-core  ←  config / integrations / persona  ←  agent / stickers / conversation  ←  gateway / app / __main__
+core  ←  config / integrations / persona  ←  agent / stickers / plugins / conversation  ←  gateway / app / __main__
 ```
 
 | 层 | 目录 | 职责 | 允许依赖 |
@@ -41,6 +41,7 @@ core  ←  config / integrations / persona  ←  agent / stickers / conversation
 | 角色 | `persona/` | 人设文本加载 | `core` |
 | 决策 | `agent/` | 多轮工具调用循环、提示词拼装 | `core` + `config` |
 | 表情库 | `stickers/` | 群表情的收集、学习、候选、群统计与持久化 | `core` + `config` |
+| 插件宿主 | `plugins/` | 可信入口、服务、事件、命令与限时会话 | `core` + `config` |
 | 会话 | `conversation/` | 触发判定、旁听、记忆、分片、编排 | 除装配层外均可 |
 | 装配 | `gateway.py` / `app.py` / `__main__.py` | 依赖注入、事件注册、生命周期 | 全部 |
 
@@ -94,6 +95,7 @@ src/stellar/
 │   ├── sticker_render.py  Pillow：表情首帧与感知指纹
 │   ├── composite.py     把内置工具会话与 MCP 会话拼成一个 ToolProvider
 │   ├── mcp/client.py    MCP 会话、工具发现、断线拆组重连、代理旁路
+│   ├── mcp/resources.py 插件共用的具名 HTTP 资源与条件缓存
 │   └── qq/              框架胶水（按职责四分，全部 import amiyabot）
 │       ├── channel.py   回复通道 + 按钮事件回应
 │       ├── chain.py     正文 / @ / 内联键盘的构造
@@ -112,6 +114,11 @@ src/stellar/
 │   ├── learn.py         单飞多模态打标与熔断
 │   ├── picker.py        群候选排序、缓存与意图解析
 │   └── service.py       运行时与控制台门面
+├── plugins/
+│   ├── __init__.py      独立包使用的公开契约
+│   ├── runtime.py       授权入口、依赖激活与级联停用
+│   ├── context.py       单次激活持有的服务、注册、任务与清理动作
+│   └── dispatch.py      只读匹配、命令执行、本人等待与群独占
 ├── conversation/
 │   ├── memory.py        会话键 + 滑动窗口 + TTL/LRU
 │   ├── reply.py         文本归一 / 长文分片 / 图片剥离 / 按钮指令解析
@@ -163,7 +170,9 @@ gateway.py        解析 payload / @ 归属复核
   ▼
 trigger.py        四态判定：direct / mention / ambient / ignore
   │
-  ├─ 所有 group 消息 ──► style.py    采样计数；满 N 条后台归纳（不阻塞本条）
+  ├─ 通过屏蔽检查的插件命中 ──► plugins/dispatch.py ──► 回复通道，结束本轮
+  │
+  ├─ 其余有效群消息 ──► style.py    采样计数；满 N 条后台归纳（不阻塞本条）
   │                   ├► groupkb.py  入记忆缓冲；攒够条数或话题结束后台归纳（不阻塞本条）
   │                   └► stickers/   收集正文里的动画表情附件（后台下载）
   │
@@ -234,6 +243,9 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 | `LLMClient` | `complete(messages, tools, ...)` → `LLMResponse` | `integrations/llm.py`（OpenAI）、`anthropic.py`（Anthropic）、`responses.py`（Responses）、`gemini.py`（Gemini） |
 | `TraceSink` | 一次运行的事件出口（Agent / 判官），实现必须同步且不抛异常 | `Pipeline` 绑到当前记录上 |
 | `ToolProvider` | `open_sessions()` 建会话、`list_tools()` 发现工具、`probe()` 启动探活 | `integrations/mcp/client.py`（MCP）、`integrations/composite.py`（拼内置工具） |
+| `PluginContext` / `PluginTurn` | 服务依赖、资源、命令和续轮 | `plugins/context.py` / `plugins/dispatch.py` |
+| `PluginDispatcher` | 只读匹配、执行、查询独占状态 | `plugins/dispatch.py` |
+| `MCPResources` | 按服务名读取数据和图片 | `integrations/mcp/resources.py` |
 | `ToolSession` | `call(name, args)` → `ToolResult`，run-scoped | 同上 |
 
 `LLMResponse.wire` 与 `ToolResult.wire` 是**原始报文**：LLM 是 HTTP 级（方法 / URL / 状态 /
@@ -246,7 +258,7 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 | `StickerRenderer` | 表情首帧与感知指纹 | `integrations/sticker_render.py` |
 
 数据对象：`ChatMessage`、`ToolCall`、`ToolSpec`、`ToolResult`、`LLMResponse`、`RequestContext`、
-`Button`、`ProbeReport`、`FaceEmoji`、`StickerFingerprint`。
+`Button`、`ProbeReport`、`FaceEmoji`、`StickerFingerprint`、`PluginSpec`、`PluginMessage`、`PluginReply`。
 
 日志只从 `core/logging.py` 取。用户可读文案按用途各有一个位置，不在函数体里另写：
 
@@ -280,6 +292,7 @@ trigger.py        四态判定：direct / mention / ambient / ignore
 | 想做的事 | 改哪里 |
 |---|---|
 | 接一个新的 MCP 服务 | `config.yaml` 加一条 `mcp.servers[]`，代码零改动 |
+| 添加可选玩法或共享服务 | 在独立 Python 包声明 [插件入口](PLUGINS.md)，由宿主装配 |
 | 加内置命令（不烧 token） | `conversation/pipeline.py` 的命令分支 + `tests/test_pipeline.py` |
 | 加一个内置工具（不走 MCP） | 在 `integrations/` 写一个实现 `ToolSession` 的类，装配根塞进 `CompositeToolProvider`；`Agent` 不用改 |
 | 加一种触发方式 | `conversation/trigger.py`（保持纯数据），在 `gateway.py` 只做取字段 |

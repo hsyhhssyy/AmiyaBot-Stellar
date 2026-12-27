@@ -53,7 +53,7 @@ openai>=3.39,<4
 | `mcp` 2.x 属性名 | snake_case：`input_schema` / `is_error` / `structured_content`。写成 1.x 的 `inputSchema` 会 AttributeError |
 | MCP 断线异常 | 常以 `ExceptionGroup` 抛出，`except ConnectionError` 抓不到。必须走 `_as_connection_error()` 递归拆组 |
 | 适配器实例 | `qq_global(...)` 返回**工厂函数**而不是实例，`adapter.api` 会拿到 function（启动期 AttributeError）。真正的 api 在 `AmiyaBot(...).instance.api` |
-| `Chain.image(target=...)` | `target` 只接受**本地路径或 bytes**。传 `https://...` 既不报错也不发图，必须用关键字 `chain.image(url=url)` |
+| `Chain.image(target=...)` | `target` 可传本地路径或图片字节，插件可直接复用 MCP 返回的素材内容。远程地址统一走 `chain.image(url=url)` |
 | `Chain.text(auto_convert=True)` | 框架默认 `True`，文本 ≥100 字会用 Pillow 渲染成图片。本项目固定传 `auto_convert=False` |
 | `llm.thinking` | DeepSeek 的 OpenAI 兼容接口里是顶层字段，但 Python SDK 只认 `extra_body`，写成顶层会被**静默忽略** |
 | `reasoning_content` 回传 | 带 tools 的请求必须把历史各轮思考原样带回（`assistant.reasoning_content`），否则 400 |

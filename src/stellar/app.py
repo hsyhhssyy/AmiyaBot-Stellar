@@ -42,7 +42,14 @@ from stellar.conversation.tickets import ButtonTicketStore
 from stellar.core.accounts import AccountGroupMap
 from stellar.core.billing import BillingStore
 from stellar.core.chatlog import ChatLog
-from stellar.core.contracts import VIDEO_TOOL_SERVER, WEB_TOOL_SERVER, ProbeReport, ToolCallContext, tool_context_now
+from stellar.core.contracts import (
+    VIDEO_TOOL_SERVER,
+    WEB_TOOL_SERVER,
+    ProbeReport,
+    RequestContext,
+    ToolCallContext,
+    tool_context_now,
+)
 from stellar.core.errors import ConfigError
 from stellar.core.journal import ReplyJournal
 from stellar.core.logging import get_logger, setup_logging
@@ -55,6 +62,7 @@ from stellar.integrations.gemini_cache import DEFAULT_CACHE_PATH
 from stellar.integrations.group_tune import GroupTuningToolSession
 from stellar.integrations.llm import OpenAICompatibleClient
 from stellar.integrations.mcp import StreamableHTTPToolProvider, proxy_label
+from stellar.integrations.mcp.resources import MCPResourceClient
 from stellar.integrations.media import HttpImageFetcher, HttpImagePrefetcher
 from stellar.integrations.qq.channel import AmiyaBotReplyChannel
 from stellar.integrations.qq.groupinfo import AccountGroupDirectory
@@ -63,6 +71,7 @@ from stellar.integrations.sticker_render import PillowStickerRenderer
 from stellar.integrations.tts import AmiyaTTS, DeepSeekTTS, ModelVerseTTS, tts_configured
 from stellar.integrations.video import VideoToolSession
 from stellar.integrations.websearch import WebToolSession
+from stellar.plugins.runtime import PluginRuntime
 from stellar.stickers import StickerService
 from stellar.webui import PageSource, start_console
 
@@ -111,6 +120,8 @@ class AppContext:
     sticker_llm: ModelClient | None = None
     video_llm: ModelClient | None = None
     billing: BillingStore | None = None
+    plugins: PluginRuntime | None = None
+    plugin_resources: MCPResourceClient | None = None
 
     async def aclose(self) -> None:
         """按「先停外部接入，再关内部资源」的顺序优雅释放。"""
@@ -121,6 +132,10 @@ class AppContext:
         await self.groupkb.aclose()
         for gateway in self.gateways or [self.gateway]:
             await gateway.close()
+        if self.plugins is not None:
+            await self.plugins.aclose()
+        if self.plugin_resources is not None:
+            await self.plugin_resources.aclose()
         if self.stickers is not None:
             await self.stickers.aclose()
         await self.provider.aclose()
@@ -624,6 +639,20 @@ async def assemble(
     # 灰区判官：``judge_enabled`` 可以按群覆盖，所以实例要常备——按全局开关决定建不建，
     # 会让「全局关、某个群单独开」静默失效。不用它的时候成本只是一个引用。
     judge = LLMJudge(llm, behavior.ambient, names=behavior.ambient.names, cfg_of=group_config.ambient_for)
+    plugins: PluginRuntime | None = None
+    resources: MCPResourceClient | None = None
+    if settings.plugins.enabled:
+        resources = MCPResourceClient(settings.enabled_servers(), behavior.mcp.auth_token)
+
+        def can_reply(ctx: RequestContext) -> bool:
+            # 超时回调可能发生在用户已被屏蔽或群已要求静默之后。
+            return ctx.channel != "group" or not (
+                control.silenced(ctx.channel_id) or blocklist.level(ctx.channel_id, ctx.user_id)
+            )
+
+        plugins = PluginRuntime(
+            settings.plugins, pipeline_channel, services={"mcp": resources}, journal=journal, can_reply=can_reply,
+        )
     pipeline = Pipeline(
         agent=agent,
         memory=memory,
@@ -649,6 +678,7 @@ async def assemble(
         journal=journal,
         agents=agent_pool,
         stickers=stickers,
+        group_busy=plugins.dispatcher.is_exclusive if plugins is not None else None,
     )
     watcher = AmbientWatcher(
         buffer=ambient_buffer,
@@ -658,6 +688,7 @@ async def assemble(
         seen_of=lambda gid: max(ambient_buffer.observed_count(gid), style.messages_seen(gid)),
         style_min_of=lambda gid: group_config.style_for(gid).min_messages,
         on_join=pipeline.handle_ambient,
+        group_busy=pipeline.group_busy,
         # 没开口的判定也要落记录：否则「为什么没接话」只能翻日志
         on_decision=pipeline.note_ambient_skip,
         judge=judge,
@@ -709,9 +740,12 @@ async def assemble(
                 account=account,
                 channel=raw_channels[account.id],
                 group_map=account_map,
+                plugins=plugins.dispatcher if plugins is not None else None,
             )
         )
     gateway = gateways[0]
+    if plugins is not None:
+        await plugins.start()
 
     return AppContext(
         settings=settings,
@@ -744,6 +778,8 @@ async def assemble(
         sticker_llm=sticker_llm,
         video_llm=video_llm,
         billing=billing,
+        plugins=plugins,
+        plugin_resources=resources,
     )
 
 

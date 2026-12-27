@@ -46,6 +46,7 @@ include = ["stellar*"]
 
 # 人设文本随包分发：缺了它 Agent 会退化为 FALLBACK_PERSONA
 [tool.setuptools.package-data]
+stellar = ["py.typed"]
 "stellar.persona" = ["*.md"]
 # 配置控制台的静态资源：随包分发，不从工作目录读
 "stellar.webui" = ["assets/*", "assets/css/*", "assets/js/*", "assets/js/views/*", "assets/vendor/*"]

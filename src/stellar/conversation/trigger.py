@@ -33,7 +33,14 @@ from stellar.conversation.payload import (
     parse_quoted,
     quote_shape,
 )
-from stellar.core.contracts import AT_ONLY_TEXT, QUOTED_SELF_TEXT, VOICE_ONLY_TEXT, RequestContext
+from stellar.core.contracts import (
+    AT_ONLY_TEXT,
+    QUOTED_SELF_TEXT,
+    VOICE_ONLY_TEXT,
+    ChannelKind,
+    PluginMessage,
+    RequestContext,
+)
 from stellar.core.logging import get_logger
 
 _log = get_logger(stage="trigger")
@@ -121,7 +128,7 @@ def looks_like_summon(text: str, names: Sequence[str]) -> bool:
     return lowered.startswith(hit) and core.startswith(_SUMMON_PREFIXES)
 
 
-def channel_of(data: Any) -> str:
+def channel_of(data: Any) -> ChannelKind:
     """判定消息来自私聊 / 频道 / 群（与 ``RequestContext.channel`` 取值一致）。"""
     if bool(getattr(data, "is_direct", False)):
         return "direct"
@@ -228,6 +235,50 @@ def classify(
     return TRIGGER_AMBIENT
 
 
+def plugin_message(
+    data: Any,
+    bot_cfg: BotConfig,
+    names: Sequence[str],
+    account_id: str,
+    *,
+    quoted_self: bool,
+) -> PluginMessage | None:
+    """只用本次发言匹配命令。未点名的消息只可能推进已存在的会话。"""
+    if getattr(data, "is_self", False) or (bot_cfg.ignore_bots and is_bot_author(data)):
+        return None
+    channel = channel_of(data)
+    user = str(getattr(data, "user_id", "") or "")
+    target = str(getattr(data, "channel_id", "") or "")
+    if not user or (channel != "direct" and not target):
+        return None
+    text = (getattr(data, "text", "") or "").strip()
+    valid, text = strip_prefix(text, bot_cfg)
+    original = text
+    addressed = channel == "direct" or bool(getattr(data, "is_at", False)) or quoted_self
+    if addressed and not valid:
+        return None
+    if valid and channel != "channel":
+        for name in sorted(names, key=len, reverse=True):
+            if name and text[:len(name)].casefold() == name.casefold():
+                text = text[len(name):].lstrip().lstrip(_ADDRESS_MARKS).lstrip()
+                addressed = True
+                break
+    return PluginMessage(
+        text=text,
+        user_id=user,
+        channel=channel,
+        channel_id=target,
+        guild_id=str(getattr(data, "guild_id", "") or ""),
+        account_id=account_id,
+        message_id=str(getattr(data, "message_id", "") or ""),
+        nickname=str(getattr(data, "nickname", "") or ""),
+        is_admin=bool(getattr(data, "is_admin", False)),
+        addressed=addressed,
+        original=original,
+        at_target=tuple(str(item) for item in (getattr(data, "at_target", None) or ())),
+    )
+
+
 def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestContext | None:
     """把框架消息转成纯数据 ``RequestContext``；没有可处理内容时返回 ``None``。
 
@@ -297,7 +348,7 @@ def build_context(data: Any, bot_cfg: BotConfig, trigger: Trigger) -> RequestCon
         text=text,
         user_id=str(getattr(data, "user_id", "") or "unknown"),
         nickname=str(getattr(data, "nickname", "") or ""),
-        channel=channel_of(data),  # type: ignore[arg-type]
+        channel=channel_of(data),
         channel_id=str(getattr(data, "channel_id", "") or ""),
         guild_id=str(getattr(data, "guild_id", "") or ""),
         message_id=str(getattr(data, "message_id", "") or ""),
@@ -331,5 +382,6 @@ __all__ = [
     "classify",
     "is_bot_author",
     "looks_like_summon",
+    "plugin_message",
     "strip_prefix",
 ]

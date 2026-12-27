@@ -711,3 +711,29 @@ def test_tts_amiya_requires_base_url(paths: dict[str, str]) -> None:
 
     filled = _config_with(paths, head + "  base_url: 'http://127.0.0.1:9880'\n")
     assert load_settings(config_path=filled).behavior.tts.effective_base_url == "http://127.0.0.1:9880"
+
+
+def test_plugin_allowlist_is_opt_in_and_only_from_yaml(paths) -> None:
+    assert not load_settings(_minimal_config(paths)).plugins.enabled
+    text = """
+plugins:
+  enabled: true
+  items:
+    counter: {}
+    sample:
+      enabled: true
+      accounts: ["main"]
+      groups: ["111"]
+      options: {service: "amiya"}
+"""
+    plugins = load_settings(_config_with(paths, _CREDENTIALS + _MINIMAL_MCP + text)).plugins
+    assert plugins.enabled and not plugins.items["counter"].enabled
+    assert plugins.items["sample"].groups == ["111"]
+    assert plugins.items["sample"].options == {"service": "amiya"}
+
+
+@pytest.mark.parametrize("line", ["items: {'../bad': {}}", "timeout_s: 0", "items: {sample: {group: []}}"])
+def test_invalid_plugin_config_is_rejected(paths, line) -> None:
+    with pytest.raises(ConfigError) as caught:
+        load_settings(_config_with(paths, _CREDENTIALS + _MINIMAL_MCP + "plugins:\n  " + line))
+    assert any(path.startswith("plugins.") for path in caught.value.invalid)

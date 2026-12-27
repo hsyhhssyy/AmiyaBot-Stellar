@@ -514,7 +514,7 @@ class ListReplyChannel:
         self.at_flags: list[bool] = []
         self.proactive_flags: list[bool] = []
         self.voices: list[str] = []
-        self.stickers: list[str] = []
+        self.stickers: list[str | bytes] = []
 
     async def send(
         self,
@@ -525,7 +525,7 @@ class ListReplyChannel:
         at: bool = False,
         proactive: bool = False,
         voice: str = "",
-        sticker: str = "",
+        sticker: str | bytes = "",
     ) -> None:
         self.sent.append(text)
         self.images.append(list(images))
